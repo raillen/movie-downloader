@@ -1659,7 +1659,7 @@ std::vector<GenreOption> fetchGenreOptions() {
 
 enum ImageMode { kImagePortraitThumb = 0, kImageCardLandscape = 1, kImageHeroBackdrop = 2,
                  kImagePosterLarge = 3, kImagePortraitBig = 4, kImageCardPoster = 5,
-                 kImageSquareThumb = 6, kImageThumbSmall = 7 };
+                 kImageSquareThumb = 6, kImageThumbSmall = 7, kImageThumbWide = 8 };
 
 struct App;
 
@@ -1669,15 +1669,17 @@ GdkPixbuf* makePixbufForMode(const GdkPixbuf* src, int mode) {
     int srcH = gdk_pixbuf_get_height(src);
     if (srcW <= 0 || srcH <= 0) return nullptr;
     if (mode == kImageCardLandscape || mode == kImageCardPoster || mode == kImageHeroBackdrop ||
-        mode == kImageSquareThumb || mode == kImageThumbSmall) {
+        mode == kImageSquareThumb || mode == kImageThumbSmall || mode == kImageThumbWide) {
         int targetW = mode == kImageCardLandscape ? 300
                       : (mode == kImageCardPoster   ? kCardImageW
                          : (mode == kImageSquareThumb ? 96
-                            : (mode == kImageThumbSmall ? 120 : 1000)));
+                            : (mode == kImageThumbSmall ? 120
+                               : (mode == kImageThumbWide ? 384 : 1000))));
         int targetH = mode == kImageCardLandscape ? 169
                       : (mode == kImageCardPoster   ? kCardImageH
                          : (mode == kImageSquareThumb ? 96
-                            : (mode == kImageThumbSmall ? 68 : 300)));
+                            : (mode == kImageThumbSmall ? 68
+                               : (mode == kImageThumbWide ? 216 : 300))));
         double targetAspect = static_cast<double>(targetW) / static_cast<double>(targetH);
         double srcAspect = static_cast<double>(srcW) / static_cast<double>(srcH);
         int cropW = srcW, cropH = srcH, cropX = 0, cropY = 0;
@@ -1879,9 +1881,9 @@ struct App {
     GtkWidget* continueFlowBox = nullptr;
     GtkWidget* continueSectionTitle = nullptr;
     GtkWidget* favoritesFlowBox = nullptr;
-    GtkWidget* favoritesSectionTitle = nullptr;
+    GtkWidget* favoritesEmptyLabel = nullptr;
     GtkWidget* watchLaterFlowBox = nullptr;
-    GtkWidget* watchLaterSectionTitle = nullptr;
+    GtkWidget* watchLaterEmptyLabel = nullptr;
     GtkWidget* viewStack = nullptr;
     GtkWidget* mainStack = nullptr;
     GtkWidget* statusLabel = nullptr;
@@ -1897,6 +1899,8 @@ struct App {
     GtkWidget* navHomeBtn = nullptr;
     GtkWidget* navDownloadsBtn = nullptr;
     GtkWidget* navLibraryBtn = nullptr;
+    GtkWidget* navFavoritesBtn = nullptr;
+    GtkWidget* navWatchLaterBtn = nullptr;
     GtkWidget* navSettingsBtn = nullptr;
 
     GtkWidget* heroImage = nullptr;
@@ -2073,14 +2077,17 @@ GtkWidget* makeNavButton(App* a, const char* iconName, const std::string& labelT
 }
 
 void setActiveNav(App* a) {
-    GtkWidget* buttons[4] = {a->navHomeBtn, a->navDownloadsBtn, a->navLibraryBtn, a->navSettingsBtn};
+    GtkWidget* buttons[6] = {a->navHomeBtn,   a->navDownloadsBtn, a->navLibraryBtn,
+                             a->navFavoritesBtn, a->navWatchLaterBtn, a->navSettingsBtn};
     const char* visible = gtk_stack_get_visible_child_name(GTK_STACK(a->mainStack));
     std::string page = visible ? visible : "home";
     int activeIndex = 0;
     if (page == "downloads") activeIndex = 1;
     else if (page == "library") activeIndex = 2;
-    else if (page == "settings") activeIndex = 3;
-    for (int i = 0; i < 4; ++i) {
+    else if (page == "favorites") activeIndex = 3;
+    else if (page == "watchlater") activeIndex = 4;
+    else if (page == "settings") activeIndex = 5;
+    for (int i = 0; i < 6; ++i) {
         if (i == activeIndex) addClass(buttons[i], "sidebar-active");
         else removeClass(buttons[i], "sidebar-active");
     }
@@ -2399,6 +2406,88 @@ std::vector<WatchEntry> loadWatchStore() {
     return loadWatchStoreLocked();
 }
 
+std::string watchThumbPathForKey(const std::string& key) {
+    unsigned long long hash = 1469598103934665603ULL;
+    for (unsigned char c : key) {
+        hash ^= c;
+        hash *= 1099511628211ULL;
+    }
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%016llx.jpg", hash);
+    return joinPath(joinPath(dirName(configFilePath()), "thumbs"), buffer);
+}
+
+std::string shellQuote(const std::string& s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    out += "'";
+    return out;
+}
+
+std::string formatSecondsForFfmpeg(double seconds) {
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "%.1f", seconds);
+    std::string text = buffer;
+    for (char& c : text) {
+        if (c == ',') c = '.';
+    }
+    return text;
+}
+
+bool captureFrameFromSource(const std::string& source, double positionSeconds,
+                            const std::string& outPath) {
+#ifdef _WIN32
+    (void)source;
+    (void)positionSeconds;
+    (void)outPath;
+    return false;
+#else
+    if (source.empty() || positionSeconds <= 0) return false;
+    gchar* ffmpeg = g_find_program_in_path("ffmpeg");
+    if (!ffmpeg) return false;
+    g_free(ffmpeg);
+    makeDirs(dirName(outPath));
+    std::string tmpPath = outPath + ".tmp.jpg";
+    auto tmpOk = [&]() { return fileSizeOf(tmpPath) > 1024; };
+    std::string pos = formatSecondsForFfmpeg(positionSeconds);
+    std::string fastSeek = "ffmpeg -hide_banner -loglevel error -ss " + pos + " -i " +
+                           shellQuote(source) + " -frames:v 1 -q:v 3 -y " + shellQuote(tmpPath) +
+                           " 2>/dev/null";
+    int seekResult = std::system(fastSeek.c_str());
+    (void)seekResult;
+    if (!tmpOk()) {
+        std::string accurateSeek = "ffmpeg -hide_banner -loglevel error -i " + shellQuote(source) +
+                                   " -ss " + pos + " -frames:v 1 -q:v 3 -y " + shellQuote(tmpPath) +
+                                   " 2>/dev/null";
+        int accurateResult = std::system(accurateSeek.c_str());
+        (void)accurateResult;
+    }
+    if (!tmpOk()) {
+        std::remove(tmpPath.c_str());
+        return false;
+    }
+    std::remove(outPath.c_str());
+    return std::rename(tmpPath.c_str(), outPath.c_str()) == 0;
+#endif
+}
+
+bool captureWatchFrame(const WatchEntry& entry) {
+    if (entry.position <= 5) return false;
+    std::string source = entry.localPath;
+    if (source.empty() && !entry.pageUrl.empty()) {
+        std::string html, err;
+        if (!httpGet(entry.pageUrl, html, err)) return false;
+        std::vector<std::string> links = extractMp4(html);
+        if (links.empty()) return false;
+        source = links[0];
+    }
+    if (source.empty()) return false;
+    return captureFrameFromSource(source, entry.position, watchThumbPathForKey(entry.key));
+}
+
 std::string formatWatchClock(double seconds) {
     if (seconds < 0) seconds = 0;
     long long total = static_cast<long long>(seconds);
@@ -2415,10 +2504,17 @@ std::string formatWatchClock(double seconds) {
 
 // ---------- external player (streaming) ----------
 
+void populateWatchSections(App* a);
+
+gboolean onWatchThumbReady(gpointer p) {
+    populateWatchSections(static_cast<App*>(p));
+    return G_SOURCE_REMOVE;
+}
+
 #ifndef _WIN32
 // Acompanha time-pos/duration do mpv via socket IPC e grava no cache a cada ciclo.
-void startMpvPositionWatcher(const std::string& socketPath, const std::string& watchKey) {
-    std::thread([socketPath, watchKey]() {
+void startMpvPositionWatcher(const std::string& socketPath, const std::string& watchKey, App* app) {
+    std::thread([socketPath, watchKey, app]() {
         int fd = -1;
         for (int attempt = 0; attempt < 60 && fd < 0; ++attempt) {
             fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
@@ -2472,6 +2568,10 @@ void startMpvPositionWatcher(const std::string& socketPath, const std::string& w
         }
         ::close(fd);
         ::unlink(socketPath.c_str());
+        WatchEntry lastEntry;
+        if (findWatchEntry(watchKey, lastEntry) && captureWatchFrame(lastEntry) && app) {
+            g_idle_add(onWatchThumbReady, app);
+        }
     }).detach();
 }
 #endif
@@ -2518,10 +2618,11 @@ bool spawnPlayerCommand(const char* program, const std::string& target, double s
 }
 
 bool spawnInPlayer(const std::string& urlOrPath, double startSeconds = 0,
-                   const std::string& watchKey = "") {
+                   const std::string& watchKey = "", App* app = nullptr) {
 #ifdef _WIN32
     (void)startSeconds;
     (void)watchKey;
+    (void)app;
     HINSTANCE result = ShellExecuteA(nullptr, "open", urlOrPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     return reinterpret_cast<INT_PTR>(result) > 32;
 #else
@@ -2539,7 +2640,7 @@ bool spawnInPlayer(const std::string& urlOrPath, double startSeconds = 0,
     for (const char* player : players) {
         if (spawnPlayerCommand(player, urlOrPath, startSeconds, mpvSocket)) {
             if (!watchKey.empty() && !mpvSocket.empty() && std::strcmp(player, "mpv") == 0) {
-                startMpvPositionWatcher(mpvSocket, watchKey);
+                startMpvPositionWatcher(mpvSocket, watchKey, app);
             }
             return true;
         }
@@ -2575,7 +2676,16 @@ gboolean onStreamResolved(gpointer p) {
         upsertWatchEntry(entry);
         WatchEntry saved;
         double startSeconds = findWatchEntry(done->pageUrl, saved) ? saved.position : 0;
-        if (spawnInPlayer(done->url, startSeconds, done->pageUrl)) {
+        if (spawnInPlayer(done->url, startSeconds, done->pageUrl, a)) {
+            if (startSeconds > 5) {
+                std::string streamUrl = done->url;
+                std::string thumbPath = watchThumbPathForKey(done->pageUrl);
+                std::thread([a, streamUrl, startSeconds, thumbPath]() {
+                    if (captureFrameFromSource(streamUrl, startSeconds, thumbPath)) {
+                        g_idle_add(onWatchThumbReady, a);
+                    }
+                }).detach();
+            }
             setLabelText(a->statusLabel, "Abrindo no player externo: " + done->title);
             setStatusIcon(a, "✓", false);
         } else {
@@ -2795,7 +2905,15 @@ bool playLocalPath(App* a, const std::string& path) {
     upsertWatchEntry(entry);
     WatchEntry saved;
     double startSeconds = findWatchEntry(entry.key, saved) ? saved.position : 0;
-    bool ok = spawnInPlayer(path, startSeconds, entry.key);
+    bool ok = spawnInPlayer(path, startSeconds, entry.key, a);
+    if (ok && startSeconds > 5) {
+        std::string thumbPath = watchThumbPathForKey(entry.key);
+        std::thread([a, path, startSeconds, thumbPath]() {
+            if (captureFrameFromSource(path, startSeconds, thumbPath)) {
+                g_idle_add(onWatchThumbReady, a);
+            }
+        }).detach();
+    }
     if (ok) {
         setLabelText(a->statusLabel, "Abrindo no player externo: " + baseName(path));
         setStatusIcon(a, "✓", false);
@@ -2872,6 +2990,7 @@ GtkWidget* makeWatchCard(App* a, const WatchEntry& entry, int section) {
     GtkWidget* card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_set_size_request(card, kCardImageW + 10, -1);
     gtk_widget_set_halign(card, GTK_ALIGN_START);
+    gtk_widget_set_valign(card, GTK_ALIGN_START);
     gtk_widget_set_hexpand(card, FALSE);
     GtkWidget* overlay = gtk_overlay_new();
     gtk_widget_set_size_request(overlay, kCardImageW, kCardImageH);
@@ -2955,27 +3074,115 @@ GtkWidget* makeWatchCard(App* a, const WatchEntry& entry, int section) {
     return card;
 }
 
+GtkWidget* makeContinueCard(App* a, const WatchEntry& entry) {
+    GtkWidget* card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_size_request(card, 330, -1);
+    gtk_widget_set_halign(card, GTK_ALIGN_START);
+    gtk_widget_set_hexpand(card, FALSE);
+
+    GtkWidget* overlay = gtk_overlay_new();
+    gtk_widget_set_size_request(overlay, 320, 180);
+    gtk_widget_set_halign(overlay, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(card), overlay, FALSE, FALSE, 0);
+
+    GtkWidget* image = gtk_image_new();
+    addClass(image, "card-image");
+    gtk_widget_set_size_request(image, 320, 180);
+    gtk_widget_set_halign(image, GTK_ALIGN_FILL);
+    gtk_widget_set_valign(image, GTK_ALIGN_FILL);
+    gtk_widget_set_hexpand(image, TRUE);
+    gtk_widget_set_vexpand(image, TRUE);
+    gtk_container_add(GTK_CONTAINER(overlay), image);
+    std::string thumbPath = watchThumbPathForKey(entry.key);
+    if (fileSizeOf(thumbPath) > 1024) {
+        setLocalImage(image, thumbPath, kImageThumbWide);
+    } else if (!entry.posterUrl.empty()) {
+        requestImageMode(image, entry.posterUrl, kImageCardLandscape);
+    } else if (!entry.localPath.empty()) {
+        std::string posterPath = localPosterForFile(entry.localPath);
+        if (!posterPath.empty()) setLocalImage(image, posterPath, kImageCardLandscape);
+    }
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), makeTypeBadge(entry.type.empty() ? "Filme" : entry.type));
+
+    GtkWidget* removeBtn = gtk_button_new_with_label("✕");
+    addClass(removeBtn, "btn-dark");
+    addClass(removeBtn, "btn-card");
+    gtk_widget_set_halign(removeBtn, GTK_ALIGN_END);
+    gtk_widget_set_valign(removeBtn, GTK_ALIGN_START);
+    gtk_widget_set_margin_end(removeBtn, 8);
+    gtk_widget_set_margin_top(removeBtn, 8);
+    g_object_set_data_full(G_OBJECT(removeBtn), "watch-key", g_strdup(entry.key.c_str()), g_free);
+    g_object_set_data(G_OBJECT(removeBtn), "watch-section", GINT_TO_POINTER(0));
+    g_signal_connect(removeBtn, "clicked", G_CALLBACK(onWatchRemoveClicked), a);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), removeBtn);
+
+    GtkWidget* playBtn = gtk_button_new_with_label("▶");
+    addClass(playBtn, "trailer-play");
+    gtk_widget_set_halign(playBtn, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(playBtn, GTK_ALIGN_CENTER);
+    g_object_set_data_full(G_OBJECT(playBtn), "watch-key", g_strdup(entry.key.c_str()), g_free);
+    g_signal_connect(playBtn, "clicked", G_CALLBACK(onWatchPlayClicked), a);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), playBtn);
+
+    if (entry.duration > 1) {
+        GtkWidget* progressBar = gtk_progress_bar_new();
+        addClass(progressBar, "card-progress");
+        gtk_widget_set_size_request(progressBar, -1, 4);
+        gtk_widget_set_halign(progressBar, GTK_ALIGN_FILL);
+        gtk_widget_set_valign(progressBar, GTK_ALIGN_END);
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(progressBar), entry.position / entry.duration);
+        gtk_overlay_add_overlay(GTK_OVERLAY(overlay), progressBar);
+    }
+
+    GtkWidget* title = gtk_label_new(entry.title.c_str());
+    addClass(title, "card-title");
+    gtk_label_set_max_width_chars(GTK_LABEL(title), 34);
+    gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+    gtk_box_pack_start(GTK_BOX(card), title, FALSE, FALSE, 0);
+
+    std::string subtitle = entry.duration > 1 && entry.position > 0
+                                 ? "Parou em " + formatWatchClock(entry.position) + " · faltam " +
+                                       formatWatchClock(entry.duration - entry.position)
+                                 : "Assistido recentemente";
+    GtkWidget* subtitleLabel = gtk_label_new(subtitle.c_str());
+    addClass(subtitleLabel, "card-subtitle");
+    gtk_label_set_max_width_chars(GTK_LABEL(subtitleLabel), 40);
+    gtk_label_set_ellipsize(GTK_LABEL(subtitleLabel), PANGO_ELLIPSIZE_END);
+    gtk_label_set_xalign(GTK_LABEL(subtitleLabel), 0.0f);
+    gtk_box_pack_start(GTK_BOX(card), subtitleLabel, FALSE, FALSE, 0);
+    return card;
+}
+
 void populateWatchSections(App* a) {
     if (!a->continueFlowBox) return;
     std::vector<WatchEntry> entries = loadWatchStore();
-    auto fillSection = [&](GtkWidget* flow, GtkWidget* title, int section,
+    auto fillSection = [&](GtkWidget* flow, GtkWidget* title, GtkWidget* emptyLabel, int section,
                            const std::function<bool(const WatchEntry&)>& predicate) {
+        if (!flow) return;
         clearContainer(flow);
         int shown = 0;
         for (const WatchEntry& entry : entries) {
             if (shown >= 8 || !predicate(entry)) continue;
-            gtk_flow_box_insert(GTK_FLOW_BOX(flow), makeWatchCard(a, entry, section), -1);
+            GtkWidget* card =
+                section == 0 ? makeContinueCard(a, entry) : makeWatchCard(a, entry, section);
+            gtk_flow_box_insert(GTK_FLOW_BOX(flow), card, -1);
             ++shown;
         }
         gtk_widget_show_all(flow);
-        gtk_widget_set_visible(title, shown > 0);
-        gtk_widget_set_visible(flow, shown > 0);
+        if (emptyLabel) {
+            gtk_widget_set_visible(emptyLabel, shown == 0);
+            gtk_widget_set_visible(flow, TRUE);
+        } else {
+            if (title) gtk_widget_set_visible(title, shown > 0);
+            gtk_widget_set_visible(flow, shown > 0);
+        }
     };
-    fillSection(a->continueFlowBox, a->continueSectionTitle, 0,
+    fillSection(a->continueFlowBox, a->continueSectionTitle, nullptr, 0,
                 [](const WatchEntry& e) { return e.played; });
-    fillSection(a->favoritesFlowBox, a->favoritesSectionTitle, 1,
+    fillSection(a->favoritesFlowBox, nullptr, a->favoritesEmptyLabel, 1,
                 [](const WatchEntry& e) { return e.favorite; });
-    fillSection(a->watchLaterFlowBox, a->watchLaterSectionTitle, 2,
+    fillSection(a->watchLaterFlowBox, nullptr, a->watchLaterEmptyLabel, 2,
                 [](const WatchEntry& e) { return e.watchLater; });
 }
 
@@ -3311,6 +3518,16 @@ void onLibraryNavClicked(App* a) {
 }
 
 void onSettingsNavClicked(App* a) { showMainPage(a, "settings"); }
+
+void onFavoritesNavClicked(App* a) {
+    showMainPage(a, "favorites");
+    populateWatchSections(a);
+}
+
+void onWatchLaterNavClicked(App* a) {
+    showMainPage(a, "watchlater");
+    populateWatchSections(a);
+}
 
 void applySettingsFromUi(App* a, bool showConfirmation) {
     const gchar* folderText = gtk_entry_get_text(GTK_ENTRY(a->settingsFolderEntry));
@@ -4302,6 +4519,12 @@ int main(int argc, char** argv) {
     app.navLibraryBtn = makeNavButton(&app, "folder", "Library");
     g_signal_connect_swapped(app.navLibraryBtn, "clicked", G_CALLBACK(onLibraryNavClicked), &app);
     gtk_box_pack_start(GTK_BOX(sidebar), app.navLibraryBtn, FALSE, FALSE, 0);
+    app.navFavoritesBtn = makeNavButton(&app, "starred", "Favoritos");
+    g_signal_connect_swapped(app.navFavoritesBtn, "clicked", G_CALLBACK(onFavoritesNavClicked), &app);
+    gtk_box_pack_start(GTK_BOX(sidebar), app.navFavoritesBtn, FALSE, FALSE, 0);
+    app.navWatchLaterBtn = makeNavButton(&app, "alarm", "Assistir mais tarde");
+    g_signal_connect_swapped(app.navWatchLaterBtn, "clicked", G_CALLBACK(onWatchLaterNavClicked), &app);
+    gtk_box_pack_start(GTK_BOX(sidebar), app.navWatchLaterBtn, FALSE, FALSE, 0);
     app.navSettingsBtn = makeNavButton(&app, "preferences-system", "Settings");
     g_signal_connect_swapped(app.navSettingsBtn, "clicked", G_CALLBACK(onSettingsNavClicked), &app);
     gtk_box_pack_start(GTK_BOX(sidebar), app.navSettingsBtn, FALSE, FALSE, 0);
@@ -4408,8 +4631,8 @@ int main(int argc, char** argv) {
         gtk_widget_set_visible(flow, FALSE);
     };
     addWatchSection("Continuar assistindo", &app.continueFlowBox, &app.continueSectionTitle);
-    addWatchSection("Favoritos", &app.favoritesFlowBox, &app.favoritesSectionTitle);
-    addWatchSection("Assistir mais tarde", &app.watchLaterFlowBox, &app.watchLaterSectionTitle);
+    gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(app.continueFlowBox), FALSE);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(app.continueFlowBox), 3);
 
     // Seção: catálogo
     GtkWidget* catalogSectionTitle = makeLabel("Mais Procurados / Tendências", "section-title");
@@ -4523,6 +4746,38 @@ int main(int argc, char** argv) {
     gtk_container_add(GTK_CONTAINER(libraryScroll), app.libraryList);
     gtk_box_pack_start(GTK_BOX(libraryPage), libraryScroll, TRUE, TRUE, 0);
     gtk_stack_add_named(GTK_STACK(app.mainStack), libraryPage, "library");
+
+    // ---- Favorites / Watch later pages (sidebar) ----
+    auto addSimpleListPage = [&](const char* pageName, const char* titleText, GtkWidget** flowOut,
+                                 GtkWidget** emptyOut) {
+        GtkWidget* scroll = gtk_scrolled_window_new(nullptr, nullptr);
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER,
+                                         GTK_POLICY_AUTOMATIC);
+        GtkWidget* page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+        gtk_container_set_border_width(GTK_CONTAINER(page), 18);
+        GtkWidget* title = makeLabel(titleText, "section-title");
+        gtk_box_pack_start(GTK_BOX(page), title, FALSE, FALSE, 0);
+        GtkWidget* flow = gtk_flow_box_new();
+        gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(flow), GTK_SELECTION_NONE);
+        gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(flow), TRUE);
+        gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(flow), 1);
+        gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(flow), 4);
+        gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(flow), 10);
+        gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(flow), 10);
+        gtk_box_pack_start(GTK_BOX(page), flow, FALSE, FALSE, 0);
+        GtkWidget* empty = makeLabel(
+            "Nada aqui ainda. Use Favoritar ou Assistir mais tarde na tela de detalhes de um título.",
+            "dim-label");
+        gtk_label_set_line_wrap(GTK_LABEL(empty), TRUE);
+        gtk_box_pack_start(GTK_BOX(page), empty, FALSE, FALSE, 0);
+        gtk_container_add(GTK_CONTAINER(scroll), page);
+        gtk_stack_add_named(GTK_STACK(app.mainStack), scroll, pageName);
+        *flowOut = flow;
+        *emptyOut = empty;
+    };
+    addSimpleListPage("favorites", "Favoritos", &app.favoritesFlowBox, &app.favoritesEmptyLabel);
+    addSimpleListPage("watchlater", "Assistir mais tarde", &app.watchLaterFlowBox,
+                      &app.watchLaterEmptyLabel);
 
     // ---- Settings page ----
     GtkWidget* settingsScroll = gtk_scrolled_window_new(nullptr, nullptr);
