@@ -33,6 +33,6 @@ case ":${PATH}:" in
     *":${BIN_DIR}:"*) ;;
     *) echo "Aviso: adicione ${BIN_DIR} ao seu PATH." ;;
 esac
-if ! ldconfig -p 2>/dev/null | grep -q 'libgtk-3\.so\.0'; then
-    echo "Aviso: instale o GTK3: sudo apt install libgtk-3-0 libcurl4"
+if [ "$(ldconfig -p 2>/dev/null | grep -c 'libgtk-3\.so\.0')" -eq 0 ] || [ "$(ldconfig -p 2>/dev/null | grep -c 'libcurl\.so\.4')" -eq 0 ]; then
+    echo "Aviso: instale as dependências: sudo apt install libgtk-3-0 libcurl4"
 fi
