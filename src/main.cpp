@@ -3132,7 +3132,7 @@ window { background-color: #0B0B0B; color: #FFFFFF; }
 .sidebar { background-color: #141414; border-right: 1px solid #262626; }
 .logo-box { padding: 18px 14px 10px 14px; }
 .logo-letter { color: #E50914; font-size: 36px; font-weight: bold; }
-.logo-text { color: #FFFFFF; font-size: 15px; font-weight: bold; }
+.logo-text { color: #FFFFFF; font-size: 13px; font-weight: bold; }
 .sidebar-item {
   background: transparent; border: none; box-shadow: none;
   border-radius: 0 8px 8px 0; padding: 9px 6px; color: #CCCCCC;
@@ -3280,7 +3280,7 @@ int main(int argc, char** argv) {
     // Sidebar
     GtkWidget* sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     addClass(sidebar, "sidebar");
-    gtk_widget_set_size_request(sidebar, 200, -1);
+    gtk_widget_set_size_request(sidebar, 212, -1);
     GtkWidget* logoBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     addClass(logoBox, "logo-box");
     GtkWidget* logoLetter = gtk_label_new("N");
@@ -3288,8 +3288,8 @@ int main(int argc, char** argv) {
     gtk_box_pack_start(GTK_BOX(logoBox), logoLetter, FALSE, FALSE, 0);
     GtkWidget* logoText = gtk_label_new("Saimo TV Downloader");
     addClass(logoText, "logo-text");
-    gtk_label_set_line_wrap(GTK_LABEL(logoText), TRUE);
-    gtk_label_set_max_width_chars(GTK_LABEL(logoText), 13);
+    gtk_label_set_line_wrap(GTK_LABEL(logoText), FALSE);
+    gtk_label_set_xalign(GTK_LABEL(logoText), 0.0f);
     gtk_box_pack_start(GTK_BOX(logoBox), logoText, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(sidebar), logoBox, FALSE, FALSE, 0);
 
