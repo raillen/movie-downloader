@@ -10,6 +10,22 @@ Programa em C++ com interface GTK3 leve para pesquisar, listar e baixar filmes e
 - **Baixar**: salva o MP4 escolhido em `~/Downloads` (ou no local escolhido), salvando também o pôster na mesma pasta quando disponível. Mostra progresso, tamanho baixado, velocidade e tempo restante. Se a primeira fonte do site estiver fora do ar, tenta automaticamente as próximas fontes da página.
 - **Retomar download**: se o download cair ou a conexão falhar, o arquivo parcial (`.part`) é mantido e o download continua de onde parou ao clicar em **Baixar** novamente (ou automaticamente entre fontes/tentativas).
 
+## Instalar (um comando)
+
+Linux:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/raillen/movie-downloader/main/install.sh | bash
+```
+
+Windows (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/raillen/movie-downloader/main/install.ps1 | iex"
+```
+
+O instalador baixa o release mais recente e instala em `~/.local/bin/saimotv-downloader` (Linux, com atalho no menu) ou em `%LOCALAPPDATA%\Programs\SaimoTVDownloader` (Windows, com atalho na área de trabalho e no menu Iniciar).
+
 ## Dependências (Debian/Ubuntu)
 
 ```bash
