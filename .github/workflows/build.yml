@@ -1,0 +1,68 @@
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libgtk-3-dev libcurl4-openssl-dev
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+      - run: |
+          mkdir -p dist
+          cp build/saimotv-downloader dist/
+          tar -C dist -czf saimotv-downloader-linux-x86_64.tar.gz saimotv-downloader
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: saimotv-downloader-linux-x86_64.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-gtk3
+            mingw-w64-x86_64-curl
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
+      - run: |
+          mkdir -p dist/lib dist/share dist/etc
+          cp build/saimotv-downloader.exe dist/
+          ldd build/saimotv-downloader.exe | grep -o '/mingw64/[^ ]*' | sort -u | while read -r f; do cp "$f" dist/; done
+          cp -r /mingw64/share/glib-2.0 dist/share/
+          cp -r /mingw64/share/icons dist/share/
+          cp -r /mingw64/share/themes dist/share/ 2>/dev/null || true
+          cp -r /mingw64/etc/gtk-3.0 dist/etc/ 2>/dev/null || true
+          mkdir -p dist/lib/gdk-pixbuf-2.0/2.10.0
+          cp -r /mingw64/lib/gdk-pixbuf-2.0/2.10.0/loaders dist/lib/gdk-pixbuf-2.0/2.10.0/
+          (cd dist && find . -name '*.dll' | sort -u > /dev/null)
+          cat > dist/run-saimotv-downloader.bat <<'BAT'
+          @echo off
+          setlocal
+          set "DIR=%~dp0"
+          set "PATH=%DIR%;%PATH%"
+          set "GTK_DATA_PREFIX=%DIR%"
+          set "GTK_EXE_PREFIX=%DIR%"
+          set "XDG_DATA_DIRS=%DIR%share"
+          start "" "%DIR%saimotv-downloader.exe" %*
+          BAT
+          zip -r saimotv-downloader-windows-x86_64.zip dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: saimotv-downloader-windows-x86_64.zip

@@ -13,7 +13,11 @@
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 
 namespace {
@@ -335,6 +339,18 @@ bool httpGet(const std::string& url, std::string& out, std::string& err) {
     return true;
 }
 
+bool truncateFile(const std::string& path, long long size) {
+    FILE* f = std::fopen(path.c_str(), "r+b");
+    if (!f) return false;
+#ifdef _WIN32
+    bool ok = _chsize_s(_fileno(f), size) == 0;
+#else
+    bool ok = ::ftruncate(fileno(f), static_cast<off_t>(size)) == 0;
+#endif
+    std::fclose(f);
+    return ok;
+}
+
 long long fileSizeOf(const std::string& path) {
     struct stat st;
     return stat(path.c_str(), &st) == 0 ? static_cast<long long>(st.st_size) : -1;
@@ -474,7 +490,7 @@ bool httpDownload(const std::string& url, const std::string& path, Task& task,
         }
         if (code >= 400) {
             // corpo de erro HTTP não faz parte do vídeo
-            if (::truncate(path.c_str(), static_cast<off_t>(existing)) != 0) {
+            if (!truncateFile(path, existing)) {
                 std::remove(path.c_str());
             }
         }
@@ -1221,6 +1237,7 @@ void chooseAndDownload(App* a, const std::string& detailUrl, const std::string& 
         "_Cancelar", GTK_RESPONSE_CANCEL, "_Salvar", GTK_RESPONSE_ACCEPT, nullptr);
     gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dlg), TRUE);
     const char* home = std::getenv("HOME");
+    if (!home) home = std::getenv("USERPROFILE");
     if (home) {
         std::string downloads = std::string(home) + "/Downloads";
         gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dlg), downloads.c_str());

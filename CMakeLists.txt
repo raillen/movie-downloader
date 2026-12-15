@@ -11,3 +11,7 @@ pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
 add_executable(saimotv-downloader src/main.cpp)
 target_link_libraries(saimotv-downloader PRIVATE PkgConfig::GTK3 PkgConfig::CURL)
 target_compile_options(saimotv-downloader PRIVATE -O2 -Wall -Wextra)
+
+if(WIN32)
+    target_link_options(saimotv-downloader PRIVATE -mwindows)
+endif()
