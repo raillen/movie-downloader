@@ -5,18 +5,23 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
 #ifdef _WIN32
 #include <io.h>
+#include <shellapi.h>
 #include <windows.h>
+#include <direct.h>
 #else
+#include <dirent.h>
 #include <unistd.h>
 #endif
 #include <vector>
@@ -27,118 +32,22 @@ const char* kBase = "https://saimotv.com";
 const char* kUserAgent =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/120.0 Safari/537.36";
-
-const int kPosterW = 130;
-const int kPosterH = 195;
-
-struct Item {
-    std::string title;
-    std::string meta;
-    std::string type;
-    std::string url;
-    std::string poster;
-};
-
-struct Episode {
-    int season = 0;
-    int number = 0;
-    std::string version;
-    std::string label;
-    std::string url;
-};
-
-enum class TaskKind { None, List, Series, Download };
-
-struct Task {
-    std::mutex m;
-    TaskKind kind = TaskKind::None;
-    bool active = false;
-    bool done = false;
-    bool ok = false;
-    double progress = -1.0;
-    std::string status;
-    std::string info;
-    std::string message;
-    std::string poster;
-    std::string detailTitle;
-    std::string detailMeta;
-    std::vector<Item> items;
-    std::vector<Episode> episodes;
-
-    void reset() {
-        kind = TaskKind::None;
-        active = true;
-        done = false;
-        ok = false;
-        progress = -1.0;
-        status.clear();
-        info.clear();
-        message.clear();
-        poster.clear();
-        detailTitle.clear();
-        detailMeta.clear();
-        items.clear();
-        episodes.clear();
-    }
-};
-
-struct App {
-    GtkWidget* window = nullptr;
-    GtkWidget* searchEntry = nullptr;
-    GtkWidget* typeCombo = nullptr;
-    GtkWidget* listView = nullptr;
-    GtkWidget* flowBox = nullptr;
-    GtkWidget* viewStack = nullptr;
-    GtkWidget* mainStack = nullptr;
-    GtkWidget* statusLabel = nullptr;
-    GtkWidget* infoLabel = nullptr;
-    GtkWidget* progress = nullptr;
-    GtkWidget* prevBtn = nullptr;
-    GtkWidget* nextBtn = nullptr;
-    GtkWidget* pageLabel = nullptr;
-    GtkWidget* downloadBtn = nullptr;
-    GtkWidget* searchBtn = nullptr;
-    GtkWidget* listBtn = nullptr;
-    GtkWidget* viewBtn = nullptr;
-
-    GtkWidget* seriesPoster = nullptr;
-    GtkWidget* seriesTitleLabel = nullptr;
-    GtkWidget* seriesMetaLabel = nullptr;
-    GtkWidget* seasonCombo = nullptr;
-    GtkWidget* episodesList = nullptr;
-    GtkWidget* episodesScroll = nullptr;
-
-    GtkListStore* listStore = nullptr;
-
-    std::vector<Item> items;
-    int page = 1;
-    int kind = 0;  // 0 = filmes, 1 = series
-
-    std::string selectedTitle;
-    std::string selectedType;
-    std::string selectedUrl;
-    std::string selectedPoster;
-
-    bool busy = false;
-    bool posterView = false;
-    bool inSeriesPage = false;
-
-    Item currentSeries;
-    std::string seriesTitle;
-    std::string seriesMeta;
-    std::string seriesPosterUrl;
-    std::vector<Episode> seriesEpisodes;
-    std::vector<int> seasons;
-    bool updatingSeasons = false;
-
-    Task task;
-};
+const int kCardImageW = 300;
+const int kCardImageH = 169;
+const int kActorCheckLimit = 30;
 
 // ---------- small text helpers ----------
 
 std::string toLower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+std::string trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
 }
 
 std::string stripAccents(const std::string& s) {
@@ -174,6 +83,8 @@ std::string stripAccents(const std::string& s) {
     return out;
 }
 
+std::string normalizeForSearch(const std::string& s) { return toLower(stripAccents(trim(s))); }
+
 std::string decodeEntities(const std::string& s) {
     std::string out;
     out.reserve(s.size());
@@ -196,12 +107,10 @@ std::string decodeEntities(const std::string& s) {
         else if (ent == "nbsp") out += ' ';
         else if (!ent.empty() && ent[0] == '#') {
             long code = 0;
-            for (size_t k = 1; k < ent.size(); ++k) {
-                char c = ent[k];
-                if (c == 'x' || c == 'X') code = std::strtol(ent.c_str() + k + 1, nullptr, 16);
-                else code = std::strtol(ent.c_str() + 1, nullptr, 10);
-                break;
-            }
+            if (ent.size() > 1 && (ent[1] == 'x' || ent[1] == 'X'))
+                code = std::strtol(ent.c_str() + 2, nullptr, 16);
+            else
+                code = std::strtol(ent.c_str() + 1, nullptr, 10);
             if (code > 0 && code < 128) out += static_cast<char>(code);
             else if (code > 0) out += '?';
             else out += s.substr(i, semi - i + 1);
@@ -221,14 +130,7 @@ std::string stripTags(const std::string& s) {
         else if (c == '>') inTag = false;
         else if (!inTag) out += c;
     }
-    return decodeEntities(out);
-}
-
-std::string trim(const std::string& s) {
-    size_t a = 0, b = s.size();
-    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
-    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
-    return s.substr(a, b - a);
+    return trim(decodeEntities(out));
 }
 
 std::string escapeMarkup(const std::string& s) {
@@ -259,13 +161,16 @@ std::string findElementText(const std::string& block, const std::string& cls) {
     size_t open = block.find('>', p);
     if (open == std::string::npos) return "";
     std::string tag;
-    for (size_t i = p; i > 0; --i) {
+    for (size_t i = p + 1; i-- > 0;) {
         if (block[i] == '<') {
             size_t j = i + 1;
-            while (j < block.size() && (std::isalnum(static_cast<unsigned char>(block[j])) || block[j] == '-')) ++j;
+            while (j < block.size() &&
+                   (std::isalnum(static_cast<unsigned char>(block[j])) || block[j] == '-'))
+                ++j;
             tag = block.substr(i + 1, j - i - 1);
             break;
         }
+        if (i == 0) break;
     }
     if (tag.empty()) return "";
     size_t close = block.find("</" + tag + ">", open);
@@ -275,10 +180,9 @@ std::string findElementText(const std::string& block, const std::string& cls) {
 
 std::string sanitizeFileName(std::string s) {
     for (char& c : s) {
-        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' ||
-            c == '<' || c == '>' || c == '|' || c == '\n' || c == '\r' || c == '\t') {
+        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' ||
+            c == '>' || c == '|' || c == '\n' || c == '\r' || c == '\t')
             c = '_';
-        }
     }
     s = trim(s);
     if (s.empty()) s = "video";
@@ -286,23 +190,327 @@ std::string sanitizeFileName(std::string s) {
 }
 
 std::string dirName(const std::string& path) {
-    size_t p = path.find_last_of('/');
-    return p == std::string::npos ? "." : path.substr(0, p);
+    size_t p = path.find_last_of("/\\");
+    if (p == std::string::npos) return ".";
+    if (p == 0) return "/";
+    return path.substr(0, p);
 }
 
 std::string baseName(const std::string& path) {
-    size_t p = path.find_last_of('/');
+    size_t p = path.find_last_of("/\\");
     return p == std::string::npos ? path : path.substr(p + 1);
 }
 
 std::string stripExtension(const std::string& name) {
     size_t p = name.find_last_of('.');
-    return p == std::string::npos ? name : name.substr(0, p);
+    size_t slash = name.find_last_of("/\\");
+    if (p == std::string::npos || (slash != std::string::npos && p < slash)) return name;
+    return name.substr(0, p);
 }
+
+std::string joinPath(const std::string& left, const std::string& right) {
+    if (left.empty()) return right;
+    char last = left.back();
+    if (last == '/' || last == '\\') return left + right;
+    return left + "/" + right;
+}
+
+std::string extractYear(const std::string& text) {
+    for (size_t i = 0; i + 4 <= text.size(); ++i) {
+        bool digits = true;
+        for (size_t k = 0; k < 4; ++k)
+            if (!std::isdigit(static_cast<unsigned char>(text[i + k]))) digits = false;
+        if (digits) return text.substr(i, 4);
+    }
+    return "";
+}
+
+bool parseYearValue(const std::string& text, int& year) {
+    std::string t = trim(text);
+    if (t.size() != 4) return false;
+    for (char c : t)
+        if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    year = std::atoi(t.c_str());
+    return true;
+}
+
+// Accepta "2024" (exato) ou faixa "2020-2024" / "2020..2024".
+bool yearMatchesFilter(const std::string& metaYear, const std::string& yearFilter) {
+    int itemYear = 0;
+    if (!parseYearValue(metaYear, itemYear)) return false;
+    std::string f = trim(yearFilter);
+    size_t sep = f.find("..");
+    size_t sepLen = 2;
+    if (sep == std::string::npos) {
+        sep = f.find('-', 4);
+        sepLen = 1;
+    }
+    if (sep != std::string::npos) {
+        int low = 0, high = 0;
+        if (parseYearValue(f.substr(0, sep), low) && parseYearValue(f.substr(sep + sepLen), high))
+            return itemYear >= low && itemYear <= high;
+        return false;
+    }
+    int wanted = 0;
+    return parseYearValue(f, wanted) && itemYear == wanted;
+}
+
+std::vector<std::string> splitByComma(const std::string& text) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : text) {
+        if (c == ',') {
+            cur = trim(cur);
+            if (!cur.empty()) out.push_back(cur);
+            cur.clear();
+        } else {
+            cur += c;
+        }
+    }
+    cur = trim(cur);
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+std::string jsonEscape(const std::string& s) {
+    std::string out;
+    char buf[8];
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20) {
+            std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+            out += buf;
+        } else {
+            out += static_cast<char>(c);
+        }
+    }
+    return out;
+}
+
+std::string jsonString(const std::string& s) { return "\"" + jsonEscape(s) + "\""; }
+
+std::string jsonStringArray(const std::vector<std::string>& values) {
+    std::string out = "[";
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (i) out += ", ";
+        out += jsonString(values[i]);
+    }
+    out += "]";
+    return out;
+}
+
+// ---------- filesystem / settings ----------
+
+bool makeDirs(const std::string& path) {
+    if (path.empty()) return false;
+    for (size_t i = 1; i <= path.size(); ++i) {
+        if (i == path.size() || path[i] == '/' || path[i] == '\\') {
+            std::string segment = path.substr(0, i);
+            if (segment.empty() || segment == "/" || segment == "\\") continue;
+            struct stat st;
+            if (stat(segment.c_str(), &st) == 0) continue;
+#ifdef _WIN32
+            _mkdir(segment.c_str());
+#else
+            mkdir(segment.c_str(), 0777);
+#endif
+        }
+    }
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+std::string homeDirectory() {
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) home = std::getenv("USERPROFILE");
+    return home ? home : ".";
+}
+
+std::string defaultDownloadFolder() { return joinPath(homeDirectory(), "Downloads"); }
+
+std::string configFilePath() {
+#ifdef _WIN32
+    const char* appData = std::getenv("APPDATA");
+    std::string root = appData && *appData ? appData : homeDirectory();
+#else
+    const char* xdg = std::getenv("XDG_CONFIG_HOME");
+    std::string root = xdg && *xdg ? xdg : joinPath(homeDirectory(), ".config");
+#endif
+    return joinPath(joinPath(root, "saimotv-downloader"), "config.txt");
+}
+
+struct Settings {
+    std::string downloadFolder;
+    bool createSubfolders = false;
+};
+
+bool readWholeFile(const std::string& path, std::string& out) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char buffer[8192];
+    size_t readCount = 0;
+    out.clear();
+    while ((readCount = std::fread(buffer, 1, sizeof(buffer), f)) > 0) out.append(buffer, readCount);
+    std::fclose(f);
+    return true;
+}
+
+bool writeWholeFile(const std::string& path, const std::string& content) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    size_t written = std::fwrite(content.data(), 1, content.size(), f);
+    std::fclose(f);
+    return written == content.size();
+}
+
+Settings loadSettings() {
+    Settings settings;
+    settings.downloadFolder = defaultDownloadFolder();
+    std::string content;
+    if (!readWholeFile(configFilePath(), content)) return settings;
+    std::istringstream input(content);
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t equalPos = line.find('=');
+        if (equalPos == std::string::npos) continue;
+        std::string key = trim(line.substr(0, equalPos));
+        std::string value = trim(line.substr(equalPos + 1));
+        if (key == "download_folder" && !value.empty())
+            settings.downloadFolder = value;
+        else if (key == "create_subfolders")
+            settings.createSubfolders = value == "1" || toLower(value) == "true";
+    }
+    return settings;
+}
+
+bool saveSettings(const Settings& settings) {
+    std::string path = configFilePath();
+    makeDirs(dirName(path));
+    std::string content = "download_folder=" + settings.downloadFolder + "\n" +
+                          std::string("create_subfolders=") + (settings.createSubfolders ? "1\n" : "0\n");
+    return writeWholeFile(path, content);
+}
+
+long long fileSizeOf(const std::string& path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 ? static_cast<long long>(st.st_size) : -1;
+}
+
+bool pathIsDirectory(const std::string& path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool listDirectoryEntries(const std::string& dir, std::vector<std::string>& names) {
+    names.clear();
+#ifdef _WIN32
+    std::string pattern = joinPath(dir, "*");
+    WIN32_FIND_DATAA findData;
+    HANDLE handle = FindFirstFileA(pattern.c_str(), &findData);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    do {
+        std::string name = findData.cFileName;
+        if (name != "." && name != "..") names.push_back(name);
+    } while (FindNextFileA(handle, &findData) != 0);
+    FindClose(handle);
+    return true;
+#else
+    DIR* handle = opendir(dir.c_str());
+    if (!handle) return false;
+    struct dirent* entry = nullptr;
+    while ((entry = readdir(handle)) != nullptr) {
+        std::string name = entry->d_name;
+        if (name != "." && name != "..") names.push_back(name);
+    }
+    closedir(handle);
+    return true;
+#endif
+}
+
+// ---------- domain types ----------
+
+struct Item {
+    std::string title;
+    std::string meta;
+    std::string type;
+    std::string url;
+    std::string poster;
+};
+
+struct Episode {
+    int season = 0;
+    int number = 0;
+    std::string version;
+    std::string label;
+    std::string url;
+};
+
+struct GenreOption {
+    std::string slug;
+    std::string label;
+};
+
+struct DetailMetadata {
+    std::string title;
+    std::string metaRaw;
+    std::string year;
+    std::string synopsis;
+    std::string castText;
+    std::string directorText;
+    std::string posterUrl;
+    std::vector<std::string> genres;
+};
+
+enum class TaskKind { None, List, Series, Download, Genres };
+
+struct Task {
+    std::mutex m;
+    TaskKind kind = TaskKind::None;
+    bool active = false;
+    bool done = false;
+    bool ok = false;
+    double progress = -1.0;
+    std::string status;
+    std::string info;
+    std::string message;
+    std::string speedText;
+    std::string downloadingUrl;
+    std::string poster;
+    std::string detailTitle;
+    std::string detailMeta;
+    DetailMetadata metadata;
+    std::vector<Item> items;
+    std::vector<Episode> episodes;
+    std::vector<GenreOption> genreOptions;
+
+    void reset() {
+        kind = TaskKind::None;
+        active = true;
+        done = false;
+        ok = false;
+        progress = -1.0;
+        status.clear();
+        info.clear();
+        message.clear();
+        speedText.clear();
+        downloadingUrl.clear();
+        poster.clear();
+        detailTitle.clear();
+        detailMeta.clear();
+        metadata = DetailMetadata{};
+        items.clear();
+        episodes.clear();
+        genreOptions.clear();
+    }
+};
 
 // ---------- HTTP ----------
 
-// No Windows o bundle de CAs vai junto do executável (etc/ssl/certs/ca-bundle.crt).
 const std::string& caBundlePath() {
     static const std::string path = []() -> std::string {
 #ifdef _WIN32
@@ -317,6 +525,7 @@ const std::string& caBundlePath() {
                 if (stat(candidate.c_str(), &st) == 0) return candidate;
             }
         }
+        (void)n;
 #endif
         return "";
     }();
@@ -374,11 +583,6 @@ bool truncateFile(const std::string& path, long long size) {
     return ok;
 }
 
-long long fileSizeOf(const std::string& path) {
-    struct stat st;
-    return stat(path.c_str(), &st) == 0 ? static_cast<long long>(st.st_size) : -1;
-}
-
 std::string formatSize(double bytes) {
     char buf[64];
     if (bytes >= 1024.0 * 1024.0 * 1024.0)
@@ -404,6 +608,7 @@ struct DownloadCtx {
     std::string fileName;
     std::string folder;
     std::string source;
+    std::string prefix;
 };
 
 int downloadProgressCb(void* p, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) {
@@ -425,10 +630,12 @@ int downloadProgressCb(void* p, curl_off_t dltotal, curl_off_t dlnow, curl_off_t
                     formatDuration(static_cast<long long>((total - now) / static_cast<double>(speed)));
         }
     }
+    std::string prefixText = ctx->prefix.empty() ? "" : ctx->prefix + "\n";
     std::lock_guard<std::mutex> lock(ctx->task->m);
     if (total > 0) ctx->task->progress = now / total;
-    ctx->task->status = "Baixando...";
-    ctx->task->info = "Arquivo: " + ctx->fileName + "\nPasta: " + ctx->folder + "\n" +
+    ctx->task->speedText = speed > 0 ? formatSize(static_cast<double>(speed)) + "/s" : "";
+    ctx->task->status = ctx->prefix.empty() ? "Baixando..." : ctx->prefix;
+    ctx->task->info = prefixText + "Arquivo: " + ctx->fileName + "\nPasta: " + ctx->folder + "\n" +
                       line + " · " + ctx->source;
     return 0;
 }
@@ -438,7 +645,8 @@ size_t writeFileCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
 }
 
 bool tryDownloadOnce(const std::string& url, const std::string& path, long long offset, Task& task,
-                     const std::string& sourceLabel, std::string& err, long& httpCode) {
+                     const std::string& sourceLabel, const std::string& prefix, std::string& err,
+                     long& httpCode) {
     httpCode = 0;
     FILE* f = std::fopen(path.c_str(), offset > 0 ? "ab" : "wb");
     if (!f) {
@@ -456,18 +664,16 @@ bool tryDownloadOnce(const std::string& url, const std::string& path, long long 
     ctx.curl = curl;
     ctx.offset = offset;
     ctx.fileName = baseName(path);
-    if (ctx.fileName.size() > 5 && ctx.fileName.compare(ctx.fileName.size() - 5, 5, ".part") == 0) {
+    if (ctx.fileName.size() > 5 && ctx.fileName.compare(ctx.fileName.size() - 5, 5, ".part") == 0)
         ctx.fileName.resize(ctx.fileName.size() - 5);
-    }
     ctx.folder = dirName(path);
     ctx.source = sourceLabel;
+    ctx.prefix = prefix;
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, kUserAgent);
-    if (offset > 0) {
-        curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, static_cast<curl_off_t>(offset));
-    }
+    if (offset > 0) curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, static_cast<curl_off_t>(offset));
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeFileCb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, f);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
@@ -494,29 +700,24 @@ bool tryDownloadOnce(const std::string& url, const std::string& path, long long 
     return true;
 }
 
-// Continua a partir de um arquivo .part existente (Range/206). Em falha de rede o
-// parcial é preservado para a próxima tentativa.
 bool httpDownload(const std::string& url, const std::string& path, Task& task,
-                  const std::string& sourceLabel, std::string& err) {
+                  const std::string& sourceLabel, const std::string& prefix, std::string& err) {
     long long existing = fileSizeOf(path);
     if (existing < 0) existing = 0;
     long code = 0;
-    if (tryDownloadOnce(url, path, existing, task, sourceLabel, err, code)) return true;
+    if (tryDownloadOnce(url, path, existing, task, sourceLabel, prefix, err, code)) return true;
     if (existing > 0) {
-        if (code == 416) return true;  // o .part já estava completo
+        if (code == 416) return true;
         if (code == 200) {
             {
                 std::lock_guard<std::mutex> lock(task.m);
                 task.progress = 0.0;
             }
-            bool ok = tryDownloadOnce(url, path, 0, task, sourceLabel, err, code);
+            bool ok = tryDownloadOnce(url, path, 0, task, sourceLabel, prefix, err, code);
             return ok && code < 400;
         }
         if (code >= 400) {
-            // corpo de erro HTTP não faz parte do vídeo
-            if (!truncateFile(path, existing)) {
-                std::remove(path.c_str());
-            }
+            if (!truncateFile(path, existing)) std::remove(path.c_str());
         }
     } else if (code >= 400) {
         std::remove(path.c_str());
@@ -542,9 +743,7 @@ std::vector<Item> parseCards(const std::string& html) {
         Item it;
         it.url = kBase + href;
         size_t imgPos = block.find("<img");
-        if (imgPos != std::string::npos) {
-            it.poster = findAttr(block.substr(imgPos, 400), "src");
-        }
+        if (imgPos != std::string::npos) it.poster = findAttr(block.substr(imgPos, 400), "src");
         it.title = findElementText(block, "poster-title");
         it.meta = findElementText(block, "poster-meta");
         it.type = href.rfind("/serie/", 0) == 0 ? "Série" : "Filme";
@@ -599,9 +798,8 @@ std::vector<Episode> parseEpisodes(const std::string& html, const std::string& s
         if (verPos != std::string::npos && verPos - q2 < 400) {
             size_t open = html.find('>', verPos);
             size_t close = html.find("</span>", open);
-            if (open != std::string::npos && close != std::string::npos) {
+            if (open != std::string::npos && close != std::string::npos)
                 ep.version = trim(stripTags(html.substr(open + 1, close - open - 1)));
-            }
         }
         ep.label = "Episódio " + std::to_string(ep.number);
         if (!ep.version.empty()) ep.label += " (" + ep.version + ")";
@@ -620,16 +818,16 @@ std::vector<std::string> extractMp4(const std::string& html) {
         size_t e = p;
         while (e < html.size()) {
             unsigned char c = static_cast<unsigned char>(html[e]);
-            if (c == '"' || c == '\'' || c == '<' || c == '>' || c == '\\' ||
-                std::isspace(c) || c == ')' || c == '(') {
+            if (c == '"' || c == '\'' || c == '<' || c == '>' || c == '\\' || std::isspace(c) ||
+                c == ')' || c == '(')
                 break;
-            }
             ++e;
         }
         std::string url = html.substr(p, e - p);
         pos = e > p ? e : p + 4;
         if (url.find(".mp4") == std::string::npos) continue;
-        while (!url.empty() && (url.back() == '.' || url.back() == ',' || url.back() == ';')) url.pop_back();
+        while (!url.empty() && (url.back() == '.' || url.back() == ',' || url.back() == ';'))
+            url.pop_back();
         if (seen.insert(url).second) out.push_back(url);
     }
     return out;
@@ -637,9 +835,9 @@ std::vector<std::string> extractMp4(const std::string& html) {
 
 std::string prettifySlug(std::string slug) {
     if (slug.size() > 5 && slug[slug.size() - 5] == '-' &&
-        std::all_of(slug.end() - 4, slug.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)); })) {
+        std::all_of(slug.end() - 4, slug.end(),
+                    [](char c) { return std::isdigit(static_cast<unsigned char>(c)); }))
         slug.resize(slug.size() - 5);
-    }
     for (char& c : slug) {
         if (c == '-') c = ' ';
     }
@@ -648,156 +846,354 @@ std::string prettifySlug(std::string slug) {
 }
 
 std::string lastPathSegment(const std::string& url) {
-    size_t p = url.find('/', std::string("https://").size());
+    size_t schemeEnd = url.find("://");
+    size_t searchFrom = schemeEnd == std::string::npos ? 0 : schemeEnd + 3;
+    size_t p = url.find('/', searchFrom);
     if (p == std::string::npos) return "";
     return url.substr(p);
 }
 
-// ---------- poster image loader (main-thread queue, curl in workers) ----------
+// Extrai sinopse, gêneros, elenco, direção e ano do que a página de detalhe expõe.
+DetailMetadata parseDetailMetadata(const std::string& html, const std::string& titleFallback) {
+    DetailMetadata meta;
+    meta.title = findElementText(html, "page-title");
+    if (meta.title.empty()) meta.title = titleFallback;
+    meta.metaRaw = findElementText(html, "detail-meta");
+    meta.year = extractYear(meta.metaRaw);
+    if (meta.year.empty()) meta.year = extractYear(meta.title);
+    meta.posterUrl = extractPoster(html);
 
-std::map<std::string, GdkPixbuf*> g_posterCache;
-std::deque<std::pair<GtkWidget*, std::string>> g_imgQueue;
-int g_imgActive = 0;
-std::deque<std::pair<GtkWidget*, std::string>> g_detailQueue;
-int g_detailActive = 0;
+    size_t synopsisPos = html.find("class=\"detail-text\"");
+    if (synopsisPos != std::string::npos) {
+        size_t open = html.find('>', synopsisPos);
+        size_t close = open == std::string::npos ? std::string::npos : html.find("</p>", open);
+        if (close != std::string::npos) meta.synopsis = stripTags(html.substr(open + 1, close - open - 1));
+    }
 
-GdkPixbuf* makeThumb(const GdkPixbuf* src) {
-    if (!src) return nullptr;
-    return gdk_pixbuf_scale_simple(src, kPosterW, kPosterH, GDK_INTERP_BILINEAR);
+    size_t pos = 0;
+    while (true) {
+        size_t p = html.find("class=\"tag\" href=\"", pos);
+        if (p == std::string::npos) break;
+        std::string href = findAttr(html.substr(p, 300), "href");
+        size_t open = html.find('>', p);
+        size_t close = open == std::string::npos ? std::string::npos : html.find("</a>", open);
+        if (close == std::string::npos) break;
+        pos = close + 4;
+        if (href.find("/genero/") == std::string::npos) continue;
+        std::string label = stripTags(html.substr(open + 1, close - open - 1));
+        if (!label.empty() && std::find(meta.genres.begin(), meta.genres.end(), label) == meta.genres.end())
+            meta.genres.push_back(label);
+    }
+
+    auto creditValue = [&](const std::string& term) -> std::string {
+        std::string needle = "<dt>" + term + "</dt>";
+        size_t p = html.find(needle);
+        if (p == std::string::npos) return "";
+        size_t ddOpen = html.find("<dd>", p + needle.size());
+        if (ddOpen == std::string::npos) return "";
+        size_t contentStart = ddOpen + 4;
+        size_t ddClose = html.find("</dd>", contentStart);
+        if (ddClose == std::string::npos) return "";
+        return stripTags(html.substr(contentStart, ddClose - contentStart));
+    };
+    meta.castText = creditValue("Elenco");
+    meta.directorText = creditValue("Direção");
+    return meta;
 }
 
-GdkPixbuf* decodePixbuf(const std::string& data) {
-    if (data.empty()) return nullptr;
-    GdkPixbufLoader* loader = gdk_pixbuf_loader_new();
-    GError* err = nullptr;
-    bool ok = gdk_pixbuf_loader_write(loader,
-                                      reinterpret_cast<const guchar*>(data.data()),
-                                      data.size(), &err) != FALSE &&
-              gdk_pixbuf_loader_close(loader, &err) != FALSE;
-    if (err) g_error_free(err);
-    GdkPixbuf* pb = ok ? gdk_pixbuf_loader_get_pixbuf(loader) : nullptr;
-    if (pb) g_object_ref(pb);
-    g_object_unref(loader);
-    return pb;
+// href="/filmes/genero/<slug>">Ação</a> -> slug + rótulo, na ordem da página.
+std::vector<GenreOption> parseGenreLinks(const std::string& html, const std::string& hrefPrefix) {
+    std::vector<GenreOption> out;
+    std::set<std::string> seen;
+    size_t pos = 0;
+    std::string needle = "href=\"" + hrefPrefix;
+    while (true) {
+        size_t p = html.find(needle, pos);
+        if (p == std::string::npos) break;
+        size_t slugStart = p + needle.size();
+        size_t slugEnd = html.find('"', slugStart);
+        if (slugEnd == std::string::npos) break;
+        std::string slug = html.substr(slugStart, slugEnd - slugStart);
+        size_t open = html.find('>', slugEnd);
+        size_t close = open == std::string::npos ? std::string::npos : html.find("</a>", open);
+        if (close == std::string::npos) break;
+        pos = close + 4;
+        if (slug.empty() || !seen.insert(slug).second) continue;
+        GenreOption option;
+        option.slug = slug;
+        option.label = stripTags(html.substr(open + 1, close - open - 1));
+        if (option.label.empty()) option.label = prettifySlug(slug);
+        out.push_back(option);
+    }
+    return out;
 }
 
-struct ImgJobDone {
-    GtkWidget* image;
-    std::string url;
-    std::string data;
-};
+// ---------- info.json ----------
 
-void launchNextImage();
-void launchNextDetail();
+bool writeInfoJson(const std::string& directory, const std::string& typeLabel,
+                   const DetailMetadata& metadata, const std::string& pageUrl,
+                   const std::string& posterUrl, const std::vector<Episode>& episodes) {
+    if (directory.empty()) return false;
+    makeDirs(directory);
+    std::string title = metadata.title;
+    std::string content = "{\n";
+    content += "  \"tipo\": " + jsonString(typeLabel) + ",\n";
+    content += "  \"titulo\": " + jsonString(title) + ",\n";
+    content += "  \"meta\": " + jsonString(metadata.metaRaw) + ",\n";
+    int year = 0;
+    if (parseYearValue(metadata.year, year)) content += "  \"ano\": " + std::to_string(year) + ",\n";
+    content += "  \"generos\": " + jsonStringArray(metadata.genres) + ",\n";
+    content += "  \"elenco\": " + jsonStringArray(splitByComma(metadata.castText)) + ",\n";
+    if (!metadata.directorText.empty())
+        content += "  \"direcao\": " + jsonString(metadata.directorText) + ",\n";
+    content += "  \"sinopse\": " + jsonString(metadata.synopsis) + ",\n";
+    content += "  \"url\": " + jsonString(pageUrl) + ",\n";
+    content += "  \"poster_url\": " + jsonString(posterUrl) + ",\n";
+    if (!episodes.empty()) {
+        std::map<int, std::vector<Episode>> bySeason;
+        for (const Episode& ep : episodes) bySeason[ep.season].push_back(ep);
+        content += "  \"temporadas\": [\n";
+        bool firstSeason = true;
+        for (const auto& seasonPair : bySeason) {
+            if (!firstSeason) content += ",\n";
+            firstSeason = false;
+            content += "    {\"numero\": " + std::to_string(seasonPair.first) + ", \"episodios\": [";
+            bool firstEpisode = true;
+            for (const Episode& ep : seasonPair.second) {
+                if (!firstEpisode) content += ", ";
+                firstEpisode = false;
+                content += "{\"numero\": " + std::to_string(ep.number) + ", \"versao\": " +
+                           jsonString(ep.version) + ", \"url\": " + jsonString(ep.url) + "}";
+            }
+            content += "]}";
+        }
+        content += "\n  ]\n";
+    } else {
+        content += "  \"temporadas\": []\n";
+    }
+    content += "}\n";
+    return writeWholeFile(joinPath(directory, "info.json"), content);
+}
 
-gboolean onImgJobDone(gpointer p) {
-    auto* d = static_cast<ImgJobDone*>(p);
-    GdkPixbuf* pb = decodePixbuf(d->data);
-    if (pb) {
-        GdkPixbuf* thumb = makeThumb(pb);
-        g_object_unref(pb);
-        if (thumb) {
-            auto it = g_posterCache.find(d->url);
-            if (it == g_posterCache.end()) {
-                g_posterCache[d->url] = g_object_ref(thumb);
+// ---------- download workers ----------
+
+bool savePosterFile(const std::string& url, const std::string& path) {
+    std::string data, err;
+    if (!httpGet(url, data, err) || data.empty()) return false;
+    return writeWholeFile(path, data);
+}
+
+// Baixa um MP4 (com retomada .part e fallback entre fontes). detailHtmlOut recebe
+// a página usada para reutilizar metadados/pôster sem baixar de novo.
+bool downloadOneMp4(Task& task, const std::string& detailUrl, const std::string& outPath,
+                    const std::string& prefix, std::string& detailHtmlOut, std::string& errOut) {
+    makeDirs(dirName(outPath));
+    const std::string fileLabel =
+        "Arquivo: " + baseName(outPath) + "\nPasta: " + dirName(outPath) + "\n";
+    const std::string prefixText = prefix.empty() ? "" : prefix + "\n";
+    {
+        std::lock_guard<std::mutex> lock(task.m);
+        task.status = prefix.empty() ? "Buscando link do vídeo..." : prefix;
+        task.info = prefixText + fileLabel + "Buscando link do vídeo...";
+        task.progress = -1.0;
+    }
+    std::string html, err;
+    if (!httpGet(detailUrl, html, err)) {
+        errOut = "Erro ao abrir a página: " + err;
+        std::lock_guard<std::mutex> lock(task.m);
+        task.message = errOut;
+        task.info = prefixText + fileLabel + errOut;
+        return false;
+    }
+    detailHtmlOut = html;
+    std::vector<std::string> links = extractMp4(html);
+    if (links.empty()) {
+        errOut = "Nenhum link MP4 encontrado nesta página.";
+        std::lock_guard<std::mutex> lock(task.m);
+        task.message = errOut;
+        task.info = prefixText + fileLabel + "Nenhum link MP4 encontrado.";
+        return false;
+    }
+    std::string tmp = outPath + ".part";
+    std::string lastErr = "nenhuma fonte disponível";
+    bool downloaded = false;
+    for (size_t i = 0; i < links.size() && !downloaded; ++i) {
+        std::string sourceLabel = links.size() > 1
+                                      ? "fonte " + std::to_string(i + 1) + "/" + std::to_string(links.size())
+                                      : "fonte única";
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            long long have = fileSizeOf(tmp);
+            if (have < 0) have = 0;
+            {
+                std::lock_guard<std::mutex> lock(task.m);
+                task.status = prefix.empty() ? "Baixando..." : prefix;
+                task.progress = -1.0;
+                task.info = prefixText + fileLabel +
+                            (have > 0
+                                 ? "Retomando de " + formatSize(static_cast<double>(have)) + " · "
+                                 : "") +
+                            sourceLabel;
             }
-            if (GTK_IS_IMAGE(d->image)) {
-                gtk_image_set_from_pixbuf(GTK_IMAGE(d->image), g_posterCache[d->url]);
+            if (httpDownload(links[i], tmp, task, sourceLabel, prefix, err)) {
+                if (std::rename(tmp.c_str(), outPath.c_str()) != 0) {
+                    std::remove(tmp.c_str());
+                    errOut = "Erro ao salvar o arquivo.";
+                    std::lock_guard<std::mutex> lock(task.m);
+                    task.info = prefixText + fileLabel + errOut;
+                    return false;
+                }
+                downloaded = true;
+                break;
             }
-            g_object_unref(thumb);
+            lastErr = err;
+            long long after = fileSizeOf(tmp);
+            if (after < 0) after = 0;
+            bool permanent = err.rfind("HTTP 4", 0) == 0;
+            if (permanent || after <= have) break;
         }
     }
-    if (d->image) g_object_unref(d->image);
-    --g_imgActive;
-    delete d;
-    launchNextImage();
-    return G_SOURCE_REMOVE;
-}
-
-void launchNextImage() {
-    while (g_imgActive < 6 && !g_imgQueue.empty()) {
-        auto job = g_imgQueue.front();
-        g_imgQueue.pop_front();
-        ++g_imgActive;
-        std::thread([job]() {
-            std::string data, err;
-            httpGet(job.second, data, err);
-            auto* done = new ImgJobDone{job.first, job.second, std::move(data)};
-            g_idle_add(onImgJobDone, done);
-        }).detach();
+    if (!downloaded) {
+        long long partial = fileSizeOf(tmp);
+        if (partial < 0) partial = 0;
+        errOut = partial > 0 ? "Download interrompido (" + lastErr + "). " +
+                                   formatSize(static_cast<double>(partial)) +
+                                   " salvos; clique em Baixar para retomar."
+                             : "Erro no download (" + lastErr +
+                                   "). Verifique se o vídeo ainda está disponível no site.";
+        std::lock_guard<std::mutex> lock(task.m);
+        task.info = prefixText + fileLabel + "Interrompido (" + lastErr + ")" +
+                    (partial > 0 ? " · parcial de " + formatSize(static_cast<double>(partial)) +
+                                       " mantido para retomada"
+                                 : "");
+        return false;
     }
+    return true;
 }
 
-void requestImage(GtkWidget* image, const std::string& url) {
-    if (!image || url.empty()) return;
-    auto it = g_posterCache.find(url);
-    if (it != g_posterCache.end()) {
-        if (GTK_IS_IMAGE(image)) gtk_image_set_from_pixbuf(GTK_IMAGE(image), it->second);
+void finishWithPosterAndInfo(const std::string& posterUrl, const std::string& posterPath,
+                             const std::string& infoDirectory, const std::string& typeLabel,
+                             const DetailMetadata& metadata, const std::string& pageUrl,
+                             const std::vector<Episode>& episodes, bool& posterSaved) {
+    if (!posterUrl.empty() && !posterSaved) {
+        if (savePosterFile(posterUrl, posterPath)) posterSaved = true;
+    }
+    writeInfoJson(infoDirectory, typeLabel, metadata, pageUrl, posterUrl, episodes);
+}
+
+void runFilmDownload(Task& task, const Item& item, const std::string& outPath) {
+    std::string html, err;
+    if (!downloadOneMp4(task, item.url, outPath, "", html, err)) {
+        std::lock_guard<std::mutex> lock(task.m);
+        task.message = err;
         return;
     }
-    g_object_ref(image);
-    g_imgQueue.push_back({image, url});
-    launchNextImage();
+    DetailMetadata metadata = parseDetailMetadata(html, item.title);
+    std::string posterUrl = !item.poster.empty() ? item.poster : metadata.posterUrl;
+    std::string posterPath = joinPath(dirName(outPath), sanitizeFileName(item.title) + "-poster.jpg");
+    bool posterSaved = false;
+    finishWithPosterAndInfo(posterUrl, posterPath, dirName(outPath), "Filme", metadata, item.url, {},
+                            posterSaved);
+    std::string fileLabel = "Arquivo: " + baseName(outPath) + "\nPasta: " + dirName(outPath) + "\n";
+    std::lock_guard<std::mutex> lock(task.m);
+    task.ok = true;
+    task.progress = 1.0;
+    task.status = "Concluído";
+    task.message = "Salvo em " + outPath + (posterSaved ? " (+ pôster)" : "");
+    task.info = fileLabel + "Concluído" + (posterSaved ? " · pôster: " + baseName(posterPath) : " (sem pôster)");
 }
 
-struct DetailJobDone {
-    GtkWidget* image;
-    std::string poster;
-};
-
-gboolean onDetailJobDone(gpointer p) {
-    auto* d = static_cast<DetailJobDone*>(p);
-    --g_detailActive;
-    if (!d->poster.empty()) {
-        requestImage(d->image, d->poster);
-    }
-    if (d->image) g_object_unref(d->image);
-    delete d;
-    launchNextDetail();
-    return G_SOURCE_REMOVE;
-}
-
-void launchNextDetail() {
-    while (g_detailActive < 4 && !g_detailQueue.empty()) {
-        auto job = g_detailQueue.front();
-        g_detailQueue.pop_front();
-        ++g_detailActive;
-        std::thread([job]() {
-            std::string html, err, poster;
-            if (httpGet(job.second, html, err)) poster = extractPoster(html);
-            auto* done = new DetailJobDone{job.first, poster};
-            g_idle_add(onDetailJobDone, done);
-        }).detach();
-    }
-}
-
-void requestItemImage(GtkWidget* image, const std::string& poster, const std::string& pageUrl) {
-    if (!image) return;
-    if (!poster.empty()) {
-        requestImage(image, poster);
+void runEpisodeDownload(Task& task, const std::string& seriesTitle, const std::string& seriesUrl,
+                        const Episode& episode, const std::string& outPath,
+                        const std::string& infoDirectory, DetailMetadata metadata,
+                        const std::vector<Episode>& allEpisodes, const std::string& posterHint) {
+    std::string html, err;
+    if (!downloadOneMp4(task, episode.url, outPath, "", html, err)) {
+        std::lock_guard<std::mutex> lock(task.m);
+        task.message = err;
         return;
     }
-    if (pageUrl.empty()) return;
-    g_object_ref(image);
-    g_detailQueue.push_back({image, pageUrl});
-    launchNextDetail();
-}
-
-void clearImageQueue() {
-    for (auto& j : g_imgQueue) {
-        if (j.first) g_object_unref(j.first);
+    if (metadata.title.empty() && !seriesUrl.empty()) {
+        std::string seriesHtml, seriesErr;
+        if (httpGet(seriesUrl, seriesHtml, seriesErr)) metadata = parseDetailMetadata(seriesHtml, seriesTitle);
     }
-    g_imgQueue.clear();
+    if (metadata.title.empty()) metadata.title = seriesTitle;
+    std::string posterUrl = !posterHint.empty() ? posterHint : metadata.posterUrl;
+    std::string posterPath = joinPath(dirName(outPath), sanitizeFileName(seriesTitle) + "-poster.jpg");
+    bool posterSaved = false;
+    finishWithPosterAndInfo(posterUrl, posterPath, infoDirectory, "Série", metadata, seriesUrl,
+                            allEpisodes, posterSaved);
+    std::string fileLabel = "Arquivo: " + baseName(outPath) + "\nPasta: " + dirName(outPath) + "\n";
+    std::lock_guard<std::mutex> lock(task.m);
+    task.ok = true;
+    task.progress = 1.0;
+    task.status = "Concluído";
+    task.message = "Salvo em " + outPath + (posterSaved ? " (+ pôster)" : "");
+    task.info = fileLabel + "Concluído" + (posterSaved ? " · pôster: " + baseName(posterPath) : " (sem pôster)");
 }
 
-void clearDetailQueue() {
-    for (auto& j : g_detailQueue) {
-        if (j.first) g_object_unref(j.first);
+void runSeasonDownload(Task& task, const std::string& seriesTitle, const std::string& seriesUrl,
+                       const std::vector<Episode>& seasonEpisodes, const std::string& downloadFolder,
+                       bool createSubfolders, DetailMetadata metadata,
+                       const std::vector<Episode>& allEpisodes, const std::string& posterHint) {
+    std::string seriesFolder = downloadFolder;
+    if (createSubfolders) seriesFolder = joinPath(downloadFolder, sanitizeFileName(seriesTitle));
+    makeDirs(seriesFolder);
+    if (metadata.title.empty() && !seriesUrl.empty()) {
+        std::string seriesHtml, seriesErr;
+        if (httpGet(seriesUrl, seriesHtml, seriesErr)) metadata = parseDetailMetadata(seriesHtml, seriesTitle);
     }
-    g_detailQueue.clear();
+    if (metadata.title.empty()) metadata.title = seriesTitle;
+    std::string posterUrl = !posterHint.empty() ? posterHint : metadata.posterUrl;
+    std::string posterPath = joinPath(seriesFolder, sanitizeFileName(seriesTitle) + "-poster.jpg");
+    bool posterSaved = false;
+    std::vector<std::string> failures;
+    int total = static_cast<int>(seasonEpisodes.size());
+    for (int i = 0; i < total; ++i) {
+        const Episode& ep = seasonEpisodes[static_cast<size_t>(i)];
+        std::string label = "T" + std::to_string(ep.season) + " E" + std::to_string(ep.number);
+        if (!ep.version.empty()) label += " (" + ep.version + ")";
+        std::string fileName = sanitizeFileName(seriesTitle + " - " + label) + ".mp4";
+        std::string outPath = createSubfolders
+                                  ? joinPath(joinPath(seriesFolder, "Temporada " + std::to_string(ep.season)),
+                                             fileName)
+                                  : joinPath(downloadFolder, fileName);
+        std::string prefix = "Episódio " + std::to_string(i + 1) + "/" + std::to_string(total) +
+                             " · " + label + " baixando...";
+        {
+            std::lock_guard<std::mutex> lock(task.m);
+            task.downloadingUrl = ep.url;
+            task.status = prefix;
+        }
+        std::string html, err;
+        if (downloadOneMp4(task, ep.url, outPath, prefix, html, err)) {
+            finishWithPosterAndInfo(posterUrl, posterPath, seriesFolder, "Série", metadata, seriesUrl,
+                                    allEpisodes, posterSaved);
+        } else {
+            failures.push_back(label + ": " + err);
+        }
+    }
+    std::lock_guard<std::mutex> lock(task.m);
+    int succeeded = total - static_cast<int>(failures.size());
+    task.ok = succeeded > 0;
+    task.progress = total > 0 ? static_cast<double>(succeeded) / static_cast<double>(total) : 1.0;
+    task.status = succeeded == total ? "Concluído" : "Concluído com falhas";
+    if (failures.empty()) {
+        task.message = "Temporada concluída: " + std::to_string(succeeded) + "/" +
+                       std::to_string(total) + " episódio(s) em " + seriesFolder +
+                       (posterSaved ? " (+ pôster)" : "");
+    } else {
+        std::string failureText;
+        for (size_t i = 0; i < failures.size(); ++i) {
+            if (i) failureText += "; ";
+            failureText += failures[i];
+        }
+        task.message = "Temporada: " + std::to_string(succeeded) + "/" + std::to_string(total) +
+                       " episódio(s) baixado(s). Falhas: " + failureText;
+    }
+    task.info = task.message;
 }
 
-// ---------- workers ----------
+// ---------- listing / search / filters workers ----------
 
 struct ListResult {
     bool ok = false;
@@ -805,11 +1201,8 @@ struct ListResult {
     std::vector<Item> items;
 };
 
-ListResult fetchListing(int kind, int page) {
+ListResult fetchListingUrl(const std::string& url) {
     ListResult res;
-    std::string base = kind == 0 ? "/filmes" : "/series";
-    std::string url = std::string(kBase) + base;
-    if (page > 1) url += "/pagina/" + std::to_string(page);
     std::string html, err;
     if (!httpGet(url, html, err)) {
         res.message = "Erro ao listar: " + err;
@@ -817,13 +1210,55 @@ ListResult fetchListing(int kind, int page) {
     }
     res.items = parseCards(html);
     res.ok = true;
-    if (res.items.empty()) res.message = "Nenhum título encontrado nesta página.";
+    return res;
+}
+
+ListResult fetchListing(int kind, int page) {
+    std::string base = kind == 0 ? "/filmes" : "/series";
+    std::string url = std::string(kBase) + base;
+    if (page > 1) url += "/pagina/" + std::to_string(page);
+    ListResult res = fetchListingUrl(url);
+    if (res.ok && res.items.empty()) res.message = "Nenhum título encontrado nesta página.";
+    return res;
+}
+
+ListResult fetchListingAll(int page) {
+    ListResult filmes = fetchListing(0, page);
+    ListResult series = fetchListing(1, page);
+    ListResult res;
+    res.ok = filmes.ok || series.ok;
+    std::set<std::string> seen;
+    for (const Item& it : filmes.items)
+        if (seen.insert(it.url).second) res.items.push_back(it);
+    for (const Item& it : series.items)
+        if (seen.insert(it.url).second) res.items.push_back(it);
+    std::sort(res.items.begin(), res.items.end(),
+              [](const Item& a, const Item& b) { return a.title < b.title; });
+    if (!filmes.message.empty() && filmes.items.empty()) res.message = filmes.message;
+    if (res.items.empty() && res.message.empty()) res.message = "Nenhum título encontrado nesta página.";
+    return res;
+}
+
+ListResult fetchGenreListing(const std::string& slug, int tabKind) {
+    ListResult res;
+    res.ok = true;
+    std::set<std::string> seen;
+    auto appendFrom = [&](const std::string& url) {
+        ListResult part = fetchListingUrl(url);
+        for (const Item& it : part.items)
+            if (seen.insert(it.url).second) res.items.push_back(it);
+    };
+    if (tabKind == 0 || tabKind == 1)
+        appendFrom(std::string(kBase) + "/filmes/genero/" + slug);
+    if (tabKind == 0 || tabKind == 2)
+        appendFrom(std::string(kBase) + "/series/genero/" + slug);
+    if (res.items.empty()) res.message = "Nenhum título encontrado neste gênero.";
     return res;
 }
 
 ListResult searchTitles(const std::string& query, Task& task) {
     ListResult res;
-    std::string norm = toLower(stripAccents(trim(query)));
+    std::string norm = normalizeForSearch(query);
     std::vector<std::string> tokens;
     {
         std::string cur;
@@ -843,7 +1278,6 @@ ListResult searchTitles(const std::string& query, Task& task) {
         res.message = "Digite um termo para pesquisar.";
         return res;
     }
-
     static std::string filmesXml, seriesXml;
     {
         std::lock_guard<std::mutex> lock(task.m);
@@ -865,7 +1299,6 @@ ListResult searchTitles(const std::string& query, Task& task) {
             return res;
         }
     }
-
     std::string querySlug;
     for (size_t i = 0; i < tokens.size(); ++i) {
         if (i) querySlug += '-';
@@ -900,11 +1333,11 @@ ListResult searchTitles(const std::string& query, Task& task) {
             Item it;
             std::string year;
             if (slug.size() > 5 && slug[slug.size() - 5] == '-' &&
-                std::all_of(slug.end() - 4, slug.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)); })) {
+                std::all_of(slug.end() - 4, slug.end(),
+                            [](char c) { return std::isdigit(static_cast<unsigned char>(c)); }))
                 year = slug.substr(slug.size() - 4);
-            }
             it.title = prettifySlug(slug);
-            it.meta = year.empty() ? "" : year;
+            it.meta = year;
             it.type = type;
             it.url = loc;
             int score = slugLower == querySlug ? 0 : (slugLower.rfind(querySlug, 0) == 0 ? 1 : 2);
@@ -925,210 +1358,917 @@ ListResult searchTitles(const std::string& query, Task& task) {
     return res;
 }
 
-bool savePosterFile(const std::string& url, const std::string& path) {
-    std::string data, err;
-    if (!httpGet(url, data, err) || data.empty()) return false;
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) return false;
-    size_t written = std::fwrite(data.data(), 1, data.size(), f);
-    std::fclose(f);
-    return written == data.size();
+bool titleMatchesQuery(const std::string& title, const std::string& query) {
+    std::string normTitle = normalizeForSearch(title);
+    std::string normQuery = normalizeForSearch(query);
+    std::istringstream input(normQuery);
+    std::string token;
+    while (input >> token) {
+        if (normTitle.find(token) == std::string::npos) return false;
+    }
+    return true;
 }
 
-void runDownload(Task& task, const std::string& detailUrl, const std::string& outPath,
-                 const std::string& posterUrlHint, const std::string& posterNameHint) {
-    const std::string fileLabel = "Arquivo: " + baseName(outPath) + "\nPasta: " + dirName(outPath) + "\n";
-    {
-        std::lock_guard<std::mutex> lock(task.m);
-        task.status = "Buscando link do vídeo...";
-        task.info = fileLabel + "Buscando link do vídeo...";
-        task.progress = -1.0;
-    }
-    std::string html, err;
-    if (!httpGet(detailUrl, html, err)) {
-        std::lock_guard<std::mutex> lock(task.m);
-        task.message = "Erro ao abrir a página: " + err;
-        task.info = fileLabel + "Erro ao abrir a página: " + err;
-        return;
-    }
-    std::vector<std::string> links = extractMp4(html);
-    if (links.empty()) {
-        std::lock_guard<std::mutex> lock(task.m);
-        task.message = "Nenhum link MP4 encontrado nesta página.";
-        task.info = fileLabel + "Nenhum link MP4 encontrado.";
-        return;
-    }
-    std::string tmp = outPath + ".part";
-    std::string lastErr = "nenhuma fonte disponível";
-    bool downloaded = false;
-    for (size_t i = 0; i < links.size() && !downloaded; ++i) {
-        std::string sourceLabel = links.size() > 1
-                                      ? "fonte " + std::to_string(i + 1) + "/" +
-                                            std::to_string(links.size())
-                                      : "fonte única";
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            long long have = fileSizeOf(tmp);
-            if (have < 0) have = 0;
-            {
-                std::lock_guard<std::mutex> lock(task.m);
-                task.status = have > 0 ? "Retomando download..." : "Baixando...";
-                task.progress = -1.0;
-                task.info = fileLabel +
-                            (have > 0 ? "Retomando de " + formatSize(static_cast<double>(have)) +
-                                            " · "
-                                      : "") +
-                            sourceLabel;
-            }
-            if (httpDownload(links[i], tmp, task, sourceLabel, err)) {
-                if (std::rename(tmp.c_str(), outPath.c_str()) != 0) {
-                    std::remove(tmp.c_str());
-                    std::lock_guard<std::mutex> lock(task.m);
-                    task.message = "Erro ao salvar o arquivo.";
-                    task.info = fileLabel + "Erro ao salvar o arquivo.";
-                    return;
-                }
-                downloaded = true;
-                break;
-            }
-            lastErr = err;
-            long long after = fileSizeOf(tmp);
-            if (after < 0) after = 0;
-            bool permanent = err.rfind("HTTP 4", 0) == 0;
-            if (permanent || after <= have) break;  // sem avanço: tenta outra fonte
+ListResult applyFilters(Task& task, const std::vector<Item>& baseItems, int tabKind,
+                        const std::string& searchQuery, const std::string& yearFilter,
+                        const std::string& genreSlug, const std::string& actorFilter) {
+    ListResult res;
+    res.ok = true;
+    std::vector<Item> items = baseItems;
+    if (!genreSlug.empty()) {
+        {
+            std::lock_guard<std::mutex> lock(task.m);
+            task.status = "Carregando gênero...";
+        }
+        ListResult genreResult = fetchGenreListing(genreSlug, tabKind);
+        items = genreResult.items;
+        if (!searchQuery.empty()) {
+            std::vector<Item> filtered;
+            for (const Item& it : items)
+                if (titleMatchesQuery(it.title, searchQuery)) filtered.push_back(it);
+            items = filtered;
         }
     }
-    if (!downloaded) {
-        long long partial = fileSizeOf(tmp);
-        if (partial < 0) partial = 0;
-        std::lock_guard<std::mutex> lock(task.m);
-        task.message = partial > 0
-                           ? "Download interrompido (" + lastErr + "). " +
-                                 formatSize(static_cast<double>(partial)) +
-                                 " salvos; clique em Baixar para retomar."
-                           : "Erro no download (" + lastErr + "). Verifique se o vídeo ainda está disponível no site.";
-        task.info = fileLabel + "Interrompido (" + lastErr + ")" +
-                    (partial > 0 ? " · parcial de " + formatSize(static_cast<double>(partial)) +
-                                       " mantido para retomada"
-                                 : "");
-        return;
+    if (!trim(yearFilter).empty()) {
+        std::vector<Item> filtered;
+        for (const Item& it : items) {
+            if (yearMatchesFilter(extractYear(it.meta), yearFilter)) filtered.push_back(it);
+        }
+        items = filtered;
     }
-
-    // Poster (opcional, mas baixado quando o site informa a imagem).
-    std::string posterUrl = posterUrlHint.empty() ? extractPoster(html) : posterUrlHint;
-    std::string posterPath;
-    if (!posterUrl.empty()) {
-        std::string posterName = posterNameHint.empty()
-                                     ? stripExtension(baseName(outPath)) + "-poster.jpg"
-                                     : posterNameHint;
-        std::string candidate = dirName(outPath) + "/" + sanitizeFileName(posterName);
-        if (savePosterFile(posterUrl, candidate)) posterPath = candidate;
+    if (!trim(actorFilter).empty()) {
+        std::string wanted = normalizeForSearch(actorFilter);
+        std::vector<Item> filtered;
+        int limit = static_cast<int>(items.size()) < kActorCheckLimit
+                        ? static_cast<int>(items.size())
+                        : kActorCheckLimit;
+        for (int i = 0; i < limit; ++i) {
+            const Item& it = items[static_cast<size_t>(i)];
+            {
+                std::lock_guard<std::mutex> lock(task.m);
+                task.status = "Verificando elenco... " + std::to_string(i + 1) + "/" +
+                              std::to_string(limit) + " · " + it.title;
+            }
+            std::string html, err;
+            if (!httpGet(it.url, html, err)) continue;
+            DetailMetadata metadata = parseDetailMetadata(html, it.title);
+            if (!metadata.castText.empty() &&
+                normalizeForSearch(metadata.castText).find(wanted) != std::string::npos)
+                filtered.push_back(it);
+        }
+        // Itens além do limite não são verificados (documentado no README).
+        res.message = std::to_string(filtered.size()) +
+                      " resultado(s) após verificar o elenco dos primeiros " + std::to_string(limit) +
+                      " itens.";
+        items = filtered;
     }
-
-    std::lock_guard<std::mutex> lock(task.m);
-    task.ok = true;
-    task.progress = 1.0;
-    task.status = "Concluído";
-    task.message = "Salvo em " + outPath + (!posterPath.empty() ? " (+ pôster)" : "");
-    task.info = fileLabel + "Concluído" +
-                (!posterPath.empty() ? " · pôster: " + baseName(posterPath) : " (sem pôster)");
+    res.items = items;
+    if (res.items.empty() && res.message.empty())
+        res.message = "Nenhum resultado com os filtros aplicados.";
+    return res;
 }
 
-// ---------- GTK UI ----------
+std::vector<GenreOption> fetchGenreOptions() {
+    std::map<std::string, GenreOption> merged;
+    std::vector<std::string> order;
+    auto mergeFrom = [&](const std::string& url, const std::string& prefix) {
+        std::string html, err;
+        if (!httpGet(url, html, err)) return;
+        for (const GenreOption& option : parseGenreLinks(html, prefix)) {
+            if (merged.find(option.slug) == merged.end()) {
+                merged[option.slug] = option;
+                order.push_back(option.slug);
+            }
+        }
+    };
+    mergeFrom(std::string(kBase) + "/filmes", "/filmes/genero/");
+    mergeFrom(std::string(kBase) + "/series", "/series/genero/");
+    std::vector<GenreOption> out;
+    for (const std::string& slug : order) out.push_back(merged[slug]);
+    return out;
+}
+
+// ---------- image loader ----------
+
+enum ImageMode { kImagePortraitThumb = 0, kImageCardLandscape = 1, kImageHeroBackdrop = 2,
+                 kImagePosterLarge = 3, kImagePortraitBig = 4 };
+
+struct App;
+
+GdkPixbuf* makePixbufForMode(const GdkPixbuf* src, int mode) {
+    if (!src) return nullptr;
+    int srcW = gdk_pixbuf_get_width(src);
+    int srcH = gdk_pixbuf_get_height(src);
+    if (srcW <= 0 || srcH <= 0) return nullptr;
+    if (mode == kImageCardLandscape || mode == kImageHeroBackdrop) {
+        int targetW = mode == kImageCardLandscape ? kCardImageW : 1000;
+        int targetH = mode == kImageCardLandscape ? kCardImageH : 300;
+        double targetAspect = static_cast<double>(targetW) / static_cast<double>(targetH);
+        double srcAspect = static_cast<double>(srcW) / static_cast<double>(srcH);
+        int cropW = srcW, cropH = srcH, cropX = 0, cropY = 0;
+        if (srcAspect > targetAspect) {
+            cropW = static_cast<int>(srcH * targetAspect);
+            cropX = (srcW - cropW) / 2;
+        } else {
+            cropH = static_cast<int>(srcW / targetAspect);
+            cropY = (srcH - cropH) / 2;
+        }
+        GdkPixbuf* cropped = gdk_pixbuf_new_subpixbuf(const_cast<GdkPixbuf*>(src), cropX, cropY,
+                                                      cropW, cropH);
+        if (!cropped) return nullptr;
+        GdkPixbuf* scaled = gdk_pixbuf_scale_simple(cropped, targetW, targetH, GDK_INTERP_BILINEAR);
+        g_object_unref(cropped);
+        return scaled;
+    }
+    if (mode == kImagePosterLarge) {
+        int targetH = 620;
+        int targetW = static_cast<int>(srcW * targetH / srcH);
+        if (targetW < 1) targetW = 1;
+        return gdk_pixbuf_scale_simple(src, targetW, targetH, GDK_INTERP_BILINEAR);
+    }
+    if (mode == kImagePortraitBig)
+        return gdk_pixbuf_scale_simple(src, 180, 270, GDK_INTERP_BILINEAR);
+    return gdk_pixbuf_scale_simple(src, 130, 195, GDK_INTERP_BILINEAR);
+}
+
+GdkPixbuf* decodePixbuf(const std::string& data) {
+    if (data.empty()) return nullptr;
+    GdkPixbufLoader* loader = gdk_pixbuf_loader_new();
+    GError* err = nullptr;
+    bool ok = gdk_pixbuf_loader_write(loader, reinterpret_cast<const guchar*>(data.data()),
+                                      data.size(), &err) != FALSE &&
+              gdk_pixbuf_loader_close(loader, &err) != FALSE;
+    if (err) g_error_free(err);
+    GdkPixbuf* pb = ok ? gdk_pixbuf_loader_get_pixbuf(loader) : nullptr;
+    if (pb) g_object_ref(pb);
+    g_object_unref(loader);
+    return pb;
+}
+
+struct ImgJob {
+    GtkWidget* image = nullptr;
+    std::string url;
+    int mode = kImagePortraitThumb;
+};
+
+enum ImageQueueKind { kQueueImage = 0, kQueueDetail = 1 };
+
+std::map<std::string, GdkPixbuf*> g_posterCache;
+std::deque<ImgJob> g_imgQueue;
+int g_imgActive = 0;
+std::deque<ImgJob> g_detailQueue;
+int g_detailActive = 0;
+
+void launchNextImage();
+void launchNextDetail();
+
+struct ImgJobDone {
+    GtkWidget* image;
+    std::string url;
+    int mode;
+    std::string data;
+};
+
+gboolean onImgJobDone(gpointer p) {
+    auto* d = static_cast<ImgJobDone*>(p);
+    GdkPixbuf* pb = decodePixbuf(d->data);
+    if (pb) {
+        GdkPixbuf* thumb = makePixbufForMode(pb, d->mode);
+        g_object_unref(pb);
+        if (thumb) {
+            std::string cacheKey = d->url + "#" + std::to_string(d->mode);
+            auto it = g_posterCache.find(cacheKey);
+            if (it == g_posterCache.end()) g_posterCache[cacheKey] = g_object_ref(thumb);
+            if (d->image && GTK_IS_IMAGE(d->image))
+                gtk_image_set_from_pixbuf(GTK_IMAGE(d->image), g_posterCache[cacheKey]);
+            g_object_unref(thumb);
+        }
+    }
+    if (d->image) g_object_unref(d->image);
+    --g_imgActive;
+    delete d;
+    launchNextImage();
+    return G_SOURCE_REMOVE;
+}
+
+void launchNextImage() {
+    while (g_imgActive < 6 && !g_imgQueue.empty()) {
+        ImgJob job = g_imgQueue.front();
+        g_imgQueue.pop_front();
+        ++g_imgActive;
+        std::thread([job]() {
+            std::string data, err;
+            httpGet(job.url, data, err);
+            auto* done = new ImgJobDone{job.image, job.url, job.mode, std::move(data)};
+            g_idle_add(onImgJobDone, done);
+        }).detach();
+    }
+}
+
+void requestImageMode(GtkWidget* image, const std::string& url, int mode) {
+    if (!image || url.empty()) return;
+    std::string cacheKey = url + "#" + std::to_string(mode);
+    auto it = g_posterCache.find(cacheKey);
+    if (it != g_posterCache.end()) {
+        if (GTK_IS_IMAGE(image)) gtk_image_set_from_pixbuf(GTK_IMAGE(image), it->second);
+        return;
+    }
+    g_object_ref(image);
+    g_imgQueue.push_back(ImgJob{image, url, mode});
+    launchNextImage();
+}
+
+struct DetailJobDone {
+    GtkWidget* image;
+    std::string poster;
+    int mode;
+};
+
+gboolean onDetailJobDone(gpointer p) {
+    auto* d = static_cast<DetailJobDone*>(p);
+    --g_detailActive;
+    if (!d->poster.empty()) requestImageMode(d->image, d->poster, d->mode);
+    if (d->image) g_object_unref(d->image);
+    delete d;
+    launchNextDetail();
+    return G_SOURCE_REMOVE;
+}
+
+void launchNextDetail() {
+    while (g_detailActive < 4 && !g_detailQueue.empty()) {
+        ImgJob job = g_detailQueue.front();
+        g_detailQueue.pop_front();
+        ++g_detailActive;
+        std::thread([job]() {
+            std::string html, err, poster;
+            if (httpGet(job.url, html, err)) poster = extractPoster(html);
+            auto* done = new DetailJobDone{job.image, poster, job.mode};
+            g_idle_add(onDetailJobDone, done);
+        }).detach();
+    }
+}
+
+void requestItemImage(GtkWidget* image, const std::string& poster, const std::string& pageUrl, int mode) {
+    if (!image) return;
+    if (!poster.empty()) {
+        requestImageMode(image, poster, mode);
+        return;
+    }
+    if (pageUrl.empty()) return;
+    g_object_ref(image);
+    g_detailQueue.push_back(ImgJob{image, pageUrl, mode});
+    launchNextDetail();
+}
+
+void clearImageQueue() {
+    for (auto& job : g_imgQueue)
+        if (job.image) g_object_unref(job.image);
+    g_imgQueue.clear();
+}
+
+void clearDetailQueue() {
+    for (auto& job : g_detailQueue)
+        if (job.image) g_object_unref(job.image);
+    g_detailQueue.clear();
+}
+
+void setLocalImage(GtkWidget* image, const std::string& path, int mode) {
+    std::string data;
+    if (!readWholeFile(path, data)) return;
+    GdkPixbuf* pb = decodePixbuf(data);
+    if (!pb) return;
+    GdkPixbuf* scaled = makePixbufForMode(pb, mode);
+    g_object_unref(pb);
+    if (scaled) {
+        if (GTK_IS_IMAGE(image)) gtk_image_set_from_pixbuf(GTK_IMAGE(image), scaled);
+        g_object_unref(scaled);
+    }
+}
+
+// ---------- App / UI ----------
+
+struct App {
+    GtkWidget* window = nullptr;
+    GtkWidget* searchEntry = nullptr;
+    GtkWidget* searchBtn = nullptr;
+    GtkWidget* filterBtn = nullptr;
+    GtkWidget* filterPopover = nullptr;
+    GtkWidget* filterYearEntry = nullptr;
+    GtkWidget* filterGenreCombo = nullptr;
+    GtkWidget* filterActorEntry = nullptr;
+
+    GtkWidget* listView = nullptr;
+    GtkWidget* flowBox = nullptr;
+    GtkWidget* localFlowBox = nullptr;
+    GtkWidget* viewStack = nullptr;
+    GtkWidget* mainStack = nullptr;
+    GtkWidget* statusLabel = nullptr;
+    GtkWidget* statusIcon = nullptr;
+    GtkWidget* speedLabel = nullptr;
+    GtkWidget* infoLabel = nullptr;
+    GtkWidget* progress = nullptr;
+    GtkWidget* prevBtn = nullptr;
+    GtkWidget* nextBtn = nullptr;
+    GtkWidget* pageLabel = nullptr;
+    GtkWidget* viewToggleBtn = nullptr;
+
+    GtkWidget* navHomeBtn = nullptr;
+    GtkWidget* navDownloadsBtn = nullptr;
+    GtkWidget* navLibraryBtn = nullptr;
+    GtkWidget* navSettingsBtn = nullptr;
+
+    GtkWidget* heroImage = nullptr;
+    GtkWidget* heroTitleLabel = nullptr;
+    GtkWidget* heroMetaLabel = nullptr;
+    GtkWidget* heroSubLabel = nullptr;
+    GtkWidget* heroDownloadBtn = nullptr;
+    GtkWidget* heroWatchBtn = nullptr;
+    GtkWidget* heroPosterBtn = nullptr;
+
+    GtkWidget* tabButtons[4] = {nullptr, nullptr, nullptr, nullptr};
+
+    GtkWidget* seriesPoster = nullptr;
+    GtkWidget* seriesTitleLabel = nullptr;
+    GtkWidget* seriesMetaLabel = nullptr;
+    GtkWidget* seriesSynopsisLabel = nullptr;
+    GtkWidget* seasonCombo = nullptr;
+    GtkWidget* episodesList = nullptr;
+    GtkWidget* episodesScroll = nullptr;
+    GtkWidget* downloadSeasonBtn = nullptr;
+
+    GtkWidget* downloadsStatusLabel = nullptr;
+    GtkWidget* downloadsInfoLabel = nullptr;
+    GtkWidget* downloadsProgress = nullptr;
+    GtkWidget* downloadsHistory = nullptr;
+
+    GtkWidget* libraryFolderLabel = nullptr;
+    GtkWidget* libraryList = nullptr;
+
+    GtkWidget* settingsFolderEntry = nullptr;
+    GtkWidget* settingsSubfoldersCheck = nullptr;
+    GtkWidget* settingsStatusLabel = nullptr;
+
+    GtkWidget* downloadsEmptyLabel = nullptr;
+
+    GtkListStore* listStore = nullptr;
+
+    std::vector<Item> items;
+    int page = 1;
+    int tab = 0;  // 0 Todos, 1 Filmes, 2 Séries
+    bool modeSearch = false;
+    std::string lastQuery;
+
+    std::string selectedTitle;
+    std::string selectedType;
+    std::string selectedUrl;
+    std::string selectedPoster;
+    std::string selectedMeta;
+
+    bool busy = false;
+    bool listViewMode = false;
+    bool inSeriesPage = false;
+
+    Item currentSeries;
+    std::string seriesTitle;
+    std::string seriesMeta;
+    std::string seriesPosterUrl;
+    DetailMetadata seriesMetadata;
+    std::vector<Episode> seriesEpisodes;
+    std::vector<int> seasons;
+    bool updatingSeasons = false;
+
+    std::vector<GenreOption> genreOptions;
+    bool genresRequested = false;
+    bool genresLoaded = false;
+
+    std::vector<std::string> downloadHistory;
+    std::map<std::string, GtkWidget*> cardProgressByUrl;
+
+    Settings settings;
+    Task task;
+};
+
+void addClass(GtkWidget* widget, const char* className) {
+    if (widget) gtk_style_context_add_class(gtk_widget_get_style_context(widget), className);
+}
+
+void removeClass(GtkWidget* widget, const char* className) {
+    if (widget) gtk_style_context_remove_class(gtk_widget_get_style_context(widget), className);
+}
+
+void setLabelText(GtkWidget* label, const std::string& text) {
+    if (label) gtk_label_set_text(GTK_LABEL(label), text.c_str());
+}
+
+void setStatusIcon(App* a, const std::string& symbol, bool isError) {
+    if (!a->statusIcon) return;
+    gtk_label_set_text(GTK_LABEL(a->statusIcon), symbol.c_str());
+    removeClass(a->statusIcon, "status-error");
+    if (isError) addClass(a->statusIcon, "status-error");
+}
 
 void setBusy(App* a, bool busy) {
     a->busy = busy;
     gtk_widget_set_sensitive(a->searchBtn, !busy);
-    gtk_widget_set_sensitive(a->listBtn, !busy);
-    gtk_widget_set_sensitive(a->typeCombo, !busy);
-    gtk_widget_set_sensitive(a->prevBtn, !busy);
-    gtk_widget_set_sensitive(a->nextBtn, !busy);
-    gtk_widget_set_sensitive(a->listView, !busy);
+    gtk_widget_set_sensitive(a->searchEntry, !busy);
+    gtk_widget_set_sensitive(a->filterBtn, !busy);
+    gtk_widget_set_sensitive(a->prevBtn, !busy && !a->modeSearch && a->page > 1);
+    gtk_widget_set_sensitive(a->nextBtn, !busy && !a->modeSearch);
     gtk_widget_set_sensitive(a->flowBox, !busy);
-    gtk_widget_set_sensitive(a->downloadBtn, !busy && !a->inSeriesPage);
+    gtk_widget_set_sensitive(a->listView, !busy);
+    gtk_widget_set_sensitive(a->heroDownloadBtn, !busy && !a->selectedUrl.empty());
+    gtk_widget_set_sensitive(a->heroWatchBtn, !busy && !a->selectedUrl.empty());
     gtk_widget_set_sensitive(a->seasonCombo, !busy);
     gtk_widget_set_sensitive(a->episodesScroll, !busy);
+    gtk_widget_set_sensitive(a->downloadSeasonBtn, !busy);
 }
 
 template <typename Fn>
-void startTask(App* a, TaskKind kind, Fn fn) {
+void startTask(App* a, TaskKind kind, const std::string& downloadingUrl, Fn fn) {
     if (a->busy) return;
     gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(a->progress), 0.0);
-    gtk_label_set_text(GTK_LABEL(a->statusLabel), "");
-    gtk_label_set_text(GTK_LABEL(a->infoLabel), "");
-    gtk_widget_set_visible(a->infoLabel, FALSE);
+    if (a->downloadsProgress)
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(a->downloadsProgress), 0.0);
+    setStatusIcon(a, "…", false);
+    setLabelText(a->speedLabel, "");
     {
         std::lock_guard<std::mutex> lock(a->task.m);
         a->task.reset();
         a->task.kind = kind;
+        a->task.downloadingUrl = downloadingUrl;
     }
     setBusy(a, true);
-    std::thread([a, fn]() {
-        Fn work = fn;
-        work(a->task);
+    std::thread([a, fn]() mutable {
+        fn(a->task);
         std::lock_guard<std::mutex> lock(a->task.m);
         a->task.done = true;
     }).detach();
 }
 
 void clearContainer(GtkWidget* container) {
+    if (!container) return;
     GList* children = gtk_container_get_children(GTK_CONTAINER(container));
-    for (GList* l = children; l; l = l->next) {
-        gtk_widget_destroy(GTK_WIDGET(l->data));
-    }
+    for (GList* l = children; l; l = l->next) gtk_widget_destroy(GTK_WIDGET(l->data));
     g_list_free(children);
 }
 
 void setImagePlaceholder(GtkWidget* image) {
+    if (!image || !GTK_IS_IMAGE(image)) return;
     gtk_image_set_from_icon_name(GTK_IMAGE(image), "image-x-generic", GTK_ICON_SIZE_DIALOG);
     gtk_image_set_pixel_size(GTK_IMAGE(image), 48);
 }
 
-GtkWidget* makePosterCard(const Item& it, int index) {
-    GtkWidget* card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-    gtk_widget_set_size_request(card, kPosterW + 10, -1);
+GtkWidget* makeLabel(const std::string& text, const char* className, float xalign = 0.0f) {
+    GtkWidget* label = gtk_label_new(text.c_str());
+    gtk_label_set_xalign(GTK_LABEL(label), xalign);
+    if (className) addClass(label, className);
+    return label;
+}
 
+GtkWidget* makeNavButton(App* a, const char* iconName, const std::string& labelText) {
+    GtkWidget* button = gtk_button_new();
+    addClass(button, "sidebar-item");
+    GtkWidget* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_set_margin_start(box, 10);
+    GtkWidget* icon = gtk_image_new_from_icon_name(iconName, GTK_ICON_SIZE_SMALL_TOOLBAR);
+    gtk_box_pack_start(GTK_BOX(box), icon, FALSE, FALSE, 0);
+    GtkWidget* label = gtk_label_new(labelText.c_str());
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(button), box);
+    (void)a;
+    return button;
+}
+
+void setActiveNav(App* a) {
+    GtkWidget* buttons[4] = {a->navHomeBtn, a->navDownloadsBtn, a->navLibraryBtn, a->navSettingsBtn};
+    const char* visible = gtk_stack_get_visible_child_name(GTK_STACK(a->mainStack));
+    std::string page = visible ? visible : "home";
+    int activeIndex = 0;
+    if (page == "downloads") activeIndex = 1;
+    else if (page == "library") activeIndex = 2;
+    else if (page == "settings") activeIndex = 3;
+    for (int i = 0; i < 4; ++i) {
+        if (i == activeIndex) addClass(buttons[i], "sidebar-active");
+        else removeClass(buttons[i], "sidebar-active");
+    }
+}
+
+void showMainPage(App* a, const char* page) {
+    gtk_stack_set_visible_child_name(GTK_STACK(a->mainStack), page);
+    setActiveNav(a);
+}
+
+// ---------- local library scan ----------
+
+struct LocalEntry {
+    std::string path;
+    std::string title;
+    long long size = 0;
+    bool isPart = false;
+};
+
+std::string readJsonTitulo(const std::string& jsonPath) {
+    std::string content;
+    if (!readWholeFile(jsonPath, content)) return "";
+    size_t keyPos = content.find("\"titulo\"");
+    if (keyPos == std::string::npos) return "";
+    size_t colon = content.find(':', keyPos);
+    if (colon == std::string::npos) return "";
+    size_t quote = content.find('"', colon);
+    if (quote == std::string::npos) return "";
+    std::string out;
+    for (size_t i = quote + 1; i < content.size(); ++i) {
+        char c = content[i];
+        if (c == '\\' && i + 1 < content.size()) {
+            char next = content[++i];
+            if (next == 'n') out += '\n';
+            else if (next == 't') out += '\t';
+            else out += next;
+        } else if (c == '"') {
+            break;
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+std::string infoTitleForLocalFile(const std::string& filePath) {
+    std::string dir = dirName(filePath);
+    std::string title = readJsonTitulo(joinPath(dir, "info.json"));
+    if (!title.empty()) return title;
+    return readJsonTitulo(joinPath(dirName(dir), "info.json"));
+}
+
+std::string localPosterForFile(const std::string& filePath) {
+    std::string dir = dirName(filePath);
+    std::string infoTitle = infoTitleForLocalFile(filePath);
+    if (!infoTitle.empty()) {
+        std::string candidate = joinPath(dir, sanitizeFileName(infoTitle) + "-poster.jpg");
+        if (fileSizeOf(candidate) > 0) return candidate;
+        candidate = joinPath(dirName(dir), sanitizeFileName(infoTitle) + "-poster.jpg");
+        if (fileSizeOf(candidate) > 0) return candidate;
+    }
+    std::string stem = stripExtension(baseName(filePath));
+    std::string candidate = joinPath(dir, stem + "-poster.jpg");
+    if (fileSizeOf(candidate) > 0) return candidate;
+    candidate = joinPath(dirName(dir), sanitizeFileName(stripExtension(baseName(filePath))) + "-poster.jpg");
+    if (fileSizeOf(candidate) > 0) return candidate;
+    // Pôster da série na pasta raiz, nomeado pela pasta pai.
+    candidate = joinPath(dirName(dir), baseName(dirName(dir)) + "-poster.jpg");
+    if (fileSizeOf(candidate) > 0) return candidate;
+    candidate = joinPath(dir, sanitizeFileName(baseName(dirName(dir))) + "-poster.jpg");
+    if (fileSizeOf(candidate) > 0) return candidate;
+    return "";
+}
+
+void scanLocalRecursive(const std::string& dir, std::vector<LocalEntry>& out) {
+    std::vector<std::string> names;
+    if (!listDirectoryEntries(dir, names)) return;
+    std::sort(names.begin(), names.end());
+    for (const std::string& name : names) {
+        std::string fullPath = joinPath(dir, name);
+        if (pathIsDirectory(fullPath)) {
+            scanLocalRecursive(fullPath, out);
+            continue;
+        }
+        std::string lowerName = toLower(name);
+        bool isPart = lowerName.size() > 5 && lowerName.compare(lowerName.size() - 5, 5, ".part") == 0;
+        bool isMp4 = lowerName.size() > 4 && lowerName.compare(lowerName.size() - 4, 4, ".mp4") == 0;
+        if (!isPart && !isMp4) continue;
+        LocalEntry entry;
+        entry.path = fullPath;
+        entry.size = fileSizeOf(fullPath);
+        if (entry.size < 0) entry.size = 0;
+        entry.isPart = isPart;
+        entry.title = infoTitleForLocalFile(fullPath);
+        if (entry.title.empty()) {
+            std::string displayName = name;
+            if (isPart) displayName = stripExtension(displayName);
+            entry.title = stripExtension(displayName);
+        }
+        out.push_back(entry);
+    }
+}
+
+std::vector<LocalEntry> scanLocalLibrary(const std::string& folder) {
+    std::vector<LocalEntry> out;
+    if (!folder.empty() && pathIsDirectory(folder)) scanLocalRecursive(folder, out);
+    std::sort(out.begin(), out.end(),
+              [](const LocalEntry& a, const LocalEntry& b) { return a.path < b.path; });
+    return out;
+}
+
+// ---------- external player (streaming) ----------
+
+bool spawnInPlayer(const std::string& urlOrPath);
+
+bool spawnPlayerCommand(const char* program, const std::string& target) {
+    gchar* found = g_find_program_in_path(program);
+    if (!found) return false;
+    g_free(found);
+#ifdef _WIN32
+    (void)target;
+    return false;
+#else
+    gchar* argvList[3];
+    argvList[0] = const_cast<gchar*>(program);
+    argvList[1] = const_cast<gchar*>(target.c_str());
+    argvList[2] = nullptr;
+    GError* err = nullptr;
+    gboolean spawned = g_spawn_async(nullptr, argvList, nullptr,
+                                     static_cast<GSpawnFlags>(G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD),
+                                     nullptr, nullptr, nullptr, &err);
+    if (err) g_error_free(err);
+    return spawned != FALSE;
+#endif
+}
+
+bool spawnInPlayer(const std::string& urlOrPath) {
+#ifdef _WIN32
+    HINSTANCE result = ShellExecuteA(nullptr, "open", urlOrPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return reinterpret_cast<INT_PTR>(result) > 32;
+#else
+    const char* players[] = {"mpv", "vlc", "totem", "gst-play-1.0"};
+    for (const char* player : players) {
+        if (spawnPlayerCommand(player, urlOrPath)) return true;
+    }
+    return false;
+#endif
+}
+
+struct StreamJobDone {
+    App* app;
+    std::string url;
+    std::string error;
+    std::string title;
+};
+
+gboolean onStreamResolved(gpointer p) {
+    auto* done = static_cast<StreamJobDone*>(p);
+    App* a = done->app;
+    setBusy(a, false);
+    if (!done->url.empty()) {
+        if (spawnInPlayer(done->url)) {
+            setLabelText(a->statusLabel, "Abrindo no player externo: " + done->title);
+            setStatusIcon(a, "✓", false);
+        } else {
+            setLabelText(a->statusLabel,
+                         "Nenhum player encontrado (mpv, vlc, totem, gst-play-1.0). Instale um player para assistir.");
+            setStatusIcon(a, "!", true);
+        }
+    } else {
+        setLabelText(a->statusLabel,
+                     done->error.empty() ? "Nenhum link MP4 encontrado para assistir." : done->error);
+        setStatusIcon(a, "!", true);
+    }
+    delete done;
+    return G_SOURCE_REMOVE;
+}
+
+void watchDetailUrl(App* a, const std::string& detailUrl, const std::string& title) {
+    if (a->busy) return;
+    setBusy(a, true);
+    setLabelText(a->statusLabel, "Buscando link para assistir: " + title);
+    setStatusIcon(a, "…", false);
+    std::thread([a, detailUrl, title]() {
+        auto* done = new StreamJobDone{a, "", "", title};
+        std::string html, err;
+        if (!httpGet(detailUrl, html, err)) {
+            done->error = "Erro ao abrir a página: " + err;
+        } else {
+            std::vector<std::string> links = extractMp4(html);
+            if (!links.empty()) done->url = links[0];
+            else done->error = "Nenhum link MP4 encontrado para assistir.";
+        }
+        g_idle_add(onStreamResolved, done);
+    }).detach();
+}
+
+// ---------- hero / cards ----------
+
+void updateSelectedFromItem(App* a, const Item& it) {
+    a->selectedTitle = it.title;
+    a->selectedType = it.type;
+    a->selectedUrl = it.url;
+    a->selectedPoster = it.poster;
+    a->selectedMeta = it.meta;
+}
+
+void updateHero(App* a) {
+    if (!a->heroTitleLabel) return;
+    if (a->selectedUrl.empty()) {
+        gtk_label_set_markup(GTK_LABEL(a->heroTitleLabel),
+                             "<span size='xx-large' weight='bold' color='#FFFFFF'>Bem-vindo ao Saimo TV Downloader</span>");
+        setLabelText(a->heroMetaLabel, "Pesquise ou navegue pelo catálogo para começar.");
+        setLabelText(a->heroSubLabel, "");
+        gtk_image_clear(GTK_IMAGE(a->heroImage));
+        gtk_widget_set_sensitive(a->heroPosterBtn, FALSE);
+        gtk_widget_set_sensitive(a->heroDownloadBtn, FALSE);
+        gtk_widget_set_sensitive(a->heroWatchBtn, FALSE);
+        return;
+    }
+    gtk_label_set_markup(
+        GTK_LABEL(a->heroTitleLabel),
+        ("<span size='xx-large' weight='bold' color='#FFFFFF'>" + escapeMarkup(a->selectedTitle) + "</span>").c_str());
+    std::string year = extractYear(a->selectedMeta);
+    std::string genrePart;
+    size_t dotPos = a->selectedMeta.find("\xc2\xb7");
+    if (dotPos != std::string::npos) genrePart = trim(a->selectedMeta.substr(dotPos + 2));
+    std::string metaLine;
+    if (a->selectedMeta.find("\xe2\x98\x85") != std::string::npos) {
+        metaLine = a->selectedMeta;
+    } else {
+        if (!year.empty()) metaLine = year;
+        if (!genrePart.empty()) {
+            if (!metaLine.empty()) metaLine += " · ";
+            metaLine += genrePart;
+        }
+        if (metaLine.empty()) metaLine = a->selectedMeta;
+    }
+    setLabelText(a->heroMetaLabel, metaLine);
+    std::string subLine = a->selectedType;
+    if (!a->selectedMeta.empty() && a->selectedMeta != metaLine) subLine += " · " + a->selectedMeta;
+    setLabelText(a->heroSubLabel, subLine);
+    gtk_image_clear(GTK_IMAGE(a->heroImage));
+    if (!a->selectedPoster.empty()) {
+        requestImageMode(a->heroImage, a->selectedPoster, kImageHeroBackdrop);
+    } else if (!a->selectedUrl.empty()) {
+        // Itens de busca não trazem pôster: busca na página de detalhe (fila existente).
+        requestItemImage(a->heroImage, "", a->selectedUrl, kImageHeroBackdrop);
+    }
+    gtk_widget_set_sensitive(a->heroPosterBtn, !a->selectedPoster.empty());
+    if (!a->busy) {
+        gtk_widget_set_sensitive(a->heroDownloadBtn, TRUE);
+        gtk_widget_set_sensitive(a->heroWatchBtn, TRUE);
+    }
+}
+
+void onCardDownloadClicked(GtkButton* btn, gpointer data);
+void onCardWatchLocalClicked(GtkButton* btn, gpointer data);
+void onEpisodeDownloadClicked(GtkButton* btn, gpointer data);
+void onEpisodeWatchClicked(GtkButton* btn, gpointer data);
+void onSeasonChanged(GtkComboBox* combo, gpointer data);
+
+void startFilmDownload(App* a, const Item& item);
+void startEpisodeDownload(App* a, int episodeIndex);
+void openSeries(App* a, const Item& item);
+
+GtkWidget* makeStateBadge(bool downloaded) {
+    GtkWidget* badge = gtk_label_new(downloaded ? "✓" : "⬇");
+    addClass(badge, downloaded ? "state-done" : "state-download");
+    gtk_widget_set_size_request(badge, 26, 26);
+    gtk_widget_set_halign(badge, GTK_ALIGN_END);
+    gtk_widget_set_valign(badge, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(badge, 8);
+    gtk_widget_set_margin_end(badge, 8);
+    return badge;
+}
+
+GtkWidget* makeTypeBadge(const std::string& typeLabel) {
+    GtkWidget* badge = gtk_label_new(typeLabel.c_str());
+    addClass(badge, "type-badge");
+    gtk_widget_set_halign(badge, GTK_ALIGN_START);
+    gtk_widget_set_valign(badge, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(badge, 8);
+    gtk_widget_set_margin_start(badge, 8);
+    return badge;
+}
+
+GtkWidget* makeCardDownloadButton(int index) {
+    GtkWidget* btn = gtk_button_new_with_label("⬇ Baixar");
+    addClass(btn, "btn-primary");
+    addClass(btn, "btn-card");
+    gtk_widget_set_halign(btn, GTK_ALIGN_END);
+    gtk_widget_set_valign(btn, GTK_ALIGN_END);
+    gtk_widget_set_margin_end(btn, 8);
+    gtk_widget_set_margin_bottom(btn, 8);
+    g_object_set_data(G_OBJECT(btn), "item-index", GINT_TO_POINTER(index));
+    return btn;
+}
+
+GtkWidget* makeLandscapeCard(App* a, const Item& it, int index) {
+    GtkWidget* card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_size_request(card, kCardImageW + 10, -1);
+    addClass(card, "poster-card-box");
+
+    GtkWidget* overlay = gtk_overlay_new();
+    gtk_widget_set_size_request(overlay, kCardImageW, kCardImageH);
     GtkWidget* image = gtk_image_new();
-    gtk_widget_set_size_request(image, kPosterW, kPosterH);
-    gtk_widget_set_halign(image, GTK_ALIGN_CENTER);
-    setImagePlaceholder(image);
-    gtk_box_pack_start(GTK_BOX(card), image, FALSE, FALSE, 0);
+    addClass(image, "card-image");
+    gtk_widget_set_size_request(image, kCardImageW, kCardImageH);
+    gtk_container_add(GTK_CONTAINER(overlay), image);
     g_object_set_data(G_OBJECT(card), "poster-image", image);
 
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), makeTypeBadge(it.type));
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), makeStateBadge(false));
+
+    GtkWidget* progressBar = gtk_progress_bar_new();
+    addClass(progressBar, "card-progress");
+    gtk_widget_set_size_request(progressBar, -1, 4);
+    gtk_widget_set_halign(progressBar, GTK_ALIGN_FILL);
+    gtk_widget_set_valign(progressBar, GTK_ALIGN_END);
+    gtk_widget_set_no_show_all(progressBar, TRUE);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), progressBar);
+    a->cardProgressByUrl[it.url] = progressBar;
+
+    GtkWidget* downloadButton = makeCardDownloadButton(index);
+    g_signal_connect(downloadButton, "clicked", G_CALLBACK(onCardDownloadClicked), a);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), downloadButton);
+
+    gtk_box_pack_start(GTK_BOX(card), overlay, FALSE, FALSE, 0);
+
     GtkWidget* title = gtk_label_new(it.title.c_str());
-    gtk_label_set_max_width_chars(GTK_LABEL(title), 18);
+    addClass(title, "card-title");
+    gtk_label_set_max_width_chars(GTK_LABEL(title), 30);
     gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
-    gtk_label_set_justify(GTK_LABEL(title), GTK_JUSTIFY_CENTER);
-    gtk_label_set_line_wrap(GTK_LABEL(title), TRUE);
-    gtk_label_set_lines(GTK_LABEL(title), 2);
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
     gtk_box_pack_start(GTK_BOX(card), title, FALSE, FALSE, 0);
 
-    std::string metaText = it.meta.empty() ? it.type : (it.meta + " · " + it.type);
-    GtkWidget* meta = gtk_label_new(metaText.c_str());
-    gtk_style_context_add_class(gtk_widget_get_style_context(meta), "dim-label");
-    gtk_label_set_max_width_chars(GTK_LABEL(meta), 18);
-    gtk_label_set_ellipsize(GTK_LABEL(meta), PANGO_ELLIPSIZE_END);
-    gtk_box_pack_start(GTK_BOX(card), meta, FALSE, FALSE, 0);
-
+    std::string subtitle = it.meta.empty() ? it.type : (it.meta + " · " + it.type);
+    GtkWidget* subtitleLabel = gtk_label_new(subtitle.c_str());
+    addClass(subtitleLabel, "card-subtitle");
+    gtk_label_set_max_width_chars(GTK_LABEL(subtitleLabel), 30);
+    gtk_label_set_ellipsize(GTK_LABEL(subtitleLabel), PANGO_ELLIPSIZE_END);
+    gtk_label_set_xalign(GTK_LABEL(subtitleLabel), 0.0f);
+    gtk_box_pack_start(GTK_BOX(card), subtitleLabel, FALSE, FALSE, 0);
     g_object_set_data(G_OBJECT(card), "item-index", GINT_TO_POINTER(index));
     return card;
 }
 
-void populatePosterGrid(App* a) {
+void populateGrid(App* a) {
     clearDetailQueue();
     clearImageQueue();
     clearContainer(a->flowBox);
+    a->cardProgressByUrl.clear();
     for (int i = 0; i < static_cast<int>(a->items.size()); ++i) {
-        const Item& it = a->items[i];
-        GtkWidget* card = makePosterCard(it, i);
+        const Item& it = a->items[static_cast<size_t>(i)];
+        GtkWidget* card = makeLandscapeCard(a, it, i);
         gtk_flow_box_insert(GTK_FLOW_BOX(a->flowBox), card, -1);
         GtkWidget* img = GTK_WIDGET(g_object_get_data(G_OBJECT(card), "poster-image"));
-        requestItemImage(img, it.poster, it.url);
+        requestItemImage(img, it.poster, it.url, kImageCardLandscape);
     }
     gtk_widget_show_all(a->flowBox);
     if (!a->items.empty()) {
         GtkFlowBoxChild* first = gtk_flow_box_get_child_at_index(GTK_FLOW_BOX(a->flowBox), 0);
         if (first) gtk_flow_box_select_child(GTK_FLOW_BOX(a->flowBox), first);
     }
+}
+
+GtkWidget* makeLocalCard(App* a, const LocalEntry& entry) {
+    GtkWidget* card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_size_request(card, kCardImageW + 10, -1);
+    GtkWidget* overlay = gtk_overlay_new();
+    gtk_widget_set_size_request(overlay, kCardImageW, kCardImageH);
+    GtkWidget* image = gtk_image_new();
+    addClass(image, "card-image");
+    gtk_widget_set_size_request(image, kCardImageW, kCardImageH);
+    gtk_container_add(GTK_CONTAINER(overlay), image);
+    std::string posterPath = localPosterForFile(entry.path);
+    if (!posterPath.empty()) setLocalImage(image, posterPath, kImageCardLandscape);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), makeTypeBadge(entry.isPart ? "Parcial" : "Baixado"));
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), makeStateBadge(!entry.isPart));
+    if (!entry.isPart) {
+        GtkWidget* btn = gtk_button_new_with_label("▶ Assistir");
+        addClass(btn, "btn-primary");
+        addClass(btn, "btn-card");
+        gtk_widget_set_halign(btn, GTK_ALIGN_END);
+        gtk_widget_set_valign(btn, GTK_ALIGN_END);
+        gtk_widget_set_margin_end(btn, 8);
+        gtk_widget_set_margin_bottom(btn, 8);
+        g_object_set_data_full(G_OBJECT(btn), "local-path", g_strdup(entry.path.c_str()), g_free);
+        g_signal_connect(btn, "clicked", G_CALLBACK(onCardWatchLocalClicked), a);
+        gtk_overlay_add_overlay(GTK_OVERLAY(overlay), btn);
+    }
+    gtk_box_pack_start(GTK_BOX(card), overlay, FALSE, FALSE, 0);
+    GtkWidget* title = gtk_label_new(entry.title.c_str());
+    addClass(title, "card-title");
+    gtk_label_set_max_width_chars(GTK_LABEL(title), 30);
+    gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+    gtk_box_pack_start(GTK_BOX(card), title, FALSE, FALSE, 0);
+    std::string subtitle = entry.isPart ? "Download parcial · " + formatSize(static_cast<double>(entry.size))
+                                        : formatSize(static_cast<double>(entry.size));
+    GtkWidget* subtitleLabel = gtk_label_new(subtitle.c_str());
+    addClass(subtitleLabel, "card-subtitle");
+    gtk_label_set_xalign(GTK_LABEL(subtitleLabel), 0.0f);
+    gtk_box_pack_start(GTK_BOX(card), subtitleLabel, FALSE, FALSE, 0);
+    return card;
+}
+
+void populateLocalDownloads(App* a) {
+    if (!a->localFlowBox) return;
+    std::vector<LocalEntry> entries = scanLocalLibrary(a->settings.downloadFolder);
+    clearContainer(a->localFlowBox);
+    int shown = 0;
+    for (const LocalEntry& entry : entries) {
+        if (shown >= 8) break;
+        gtk_flow_box_insert(GTK_FLOW_BOX(a->localFlowBox), makeLocalCard(a, entry), -1);
+        ++shown;
+    }
+    gtk_widget_show_all(a->localFlowBox);
+    if (a->downloadsEmptyLabel) gtk_widget_set_visible(a->downloadsEmptyLabel, shown == 0);
 }
 
 void fillListStore(App* a, const std::vector<Item>& items) {
@@ -1140,40 +2280,48 @@ void fillListStore(App* a, const std::vector<Item>& items) {
         gtk_list_store_set(a->listStore, &iter, 0, it.title.c_str(), 1, it.meta.c_str(),
                            2, it.type.c_str(), 3, it.url.c_str(), -1);
     }
-    populatePosterGrid(a);
-    if (gtk_tree_model_iter_n_children(GTK_TREE_MODEL(a->listStore), nullptr) > 0) {
+    populateGrid(a);
+    populateLocalDownloads(a);
+    if (!items.empty()) {
+        updateSelectedFromItem(a, items[0]);
         GtkTreePath* path = gtk_tree_path_new_first();
-        gtk_tree_selection_select_path(
-            gtk_tree_view_get_selection(GTK_TREE_VIEW(a->listView)), path);
+        gtk_tree_selection_select_path(gtk_tree_view_get_selection(GTK_TREE_VIEW(a->listView)), path);
         gtk_tree_path_free(path);
+    } else {
+        a->selectedTitle.clear();
+        a->selectedType.clear();
+        a->selectedUrl.clear();
+        a->selectedPoster.clear();
+        a->selectedMeta.clear();
     }
+    updateHero(a);
 }
 
-void updateSelectedFromItem(App* a, const Item& it) {
-    a->selectedTitle = it.title;
-    a->selectedType = it.type;
-    a->selectedUrl = it.url;
-    a->selectedPoster = it.poster;
-}
-
-void onEpisodeDownloadClicked(GtkButton* btn, gpointer data);
-void onSeasonChanged(GtkComboBox* combo, gpointer data);
+// ---------- series page ----------
 
 void populateEpisodesForSeason(App* a, int season) {
     clearContainer(a->episodesList);
     bool any = false;
     for (int i = 0; i < static_cast<int>(a->seriesEpisodes.size()); ++i) {
-        const Episode& ep = a->seriesEpisodes[i];
+        const Episode& ep = a->seriesEpisodes[static_cast<size_t>(i)];
         if (ep.season != season) continue;
         any = true;
         GtkWidget* row = gtk_list_box_row_new();
+        addClass(row, "episode-row");
         GtkWidget* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         gtk_container_set_border_width(GTK_CONTAINER(box), 4);
         GtkWidget* label = gtk_label_new(ep.label.c_str());
+        addClass(label, "card-title");
         gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
         gtk_widget_set_hexpand(label, TRUE);
         gtk_box_pack_start(GTK_BOX(box), label, TRUE, TRUE, 0);
-        GtkWidget* btn = gtk_button_new_with_label("Baixar");
+        GtkWidget* watchBtn = gtk_button_new_with_label("▶ Assistir");
+        addClass(watchBtn, "btn-dark");
+        g_object_set_data(G_OBJECT(watchBtn), "ep-index", GINT_TO_POINTER(i));
+        g_signal_connect(watchBtn, "clicked", G_CALLBACK(onEpisodeWatchClicked), a);
+        gtk_box_pack_end(GTK_BOX(box), watchBtn, FALSE, FALSE, 0);
+        GtkWidget* btn = gtk_button_new_with_label("⬇ Baixar");
+        addClass(btn, "btn-primary");
         g_object_set_data(G_OBJECT(btn), "ep-index", GINT_TO_POINTER(i));
         g_signal_connect(btn, "clicked", G_CALLBACK(onEpisodeDownloadClicked), a);
         gtk_box_pack_end(GTK_BOX(box), btn, FALSE, FALSE, 0);
@@ -1197,6 +2345,10 @@ void openSeries(App* a, const Item& item) {
     a->seriesTitle = item.title;
     a->seriesMeta = item.meta;
     a->seriesPosterUrl = item.poster;
+    a->seriesMetadata = DetailMetadata{};
+    a->seriesMetadata.title = item.title;
+    a->seriesMetadata.metaRaw = item.meta;
+    a->seriesMetadata.posterUrl = item.poster;
     a->seriesEpisodes.clear();
     a->seasons.clear();
     a->updatingSeasons = true;
@@ -1205,16 +2357,17 @@ void openSeries(App* a, const Item& item) {
     clearContainer(a->episodesList);
 
     gtk_label_set_markup(GTK_LABEL(a->seriesTitleLabel),
-                         ("<span size='x-large' weight='bold'>" + escapeMarkup(item.title) + "</span>").c_str());
-    gtk_label_set_text(GTK_LABEL(a->seriesMetaLabel), item.meta.c_str());
+                         ("<span size='x-large' weight='bold' color='#FFFFFF'>" + escapeMarkup(item.title) + "</span>").c_str());
+    setLabelText(a->seriesMetaLabel, item.meta);
+    setLabelText(a->seriesSynopsisLabel, "");
     setImagePlaceholder(a->seriesPoster);
-    if (!item.poster.empty()) requestImage(a->seriesPoster, item.poster);
+    if (!item.poster.empty()) requestImageMode(a->seriesPoster, item.poster, kImagePortraitBig);
 
-    gtk_stack_set_visible_child_name(GTK_STACK(a->mainStack), "series");
-    gtk_widget_set_sensitive(a->downloadBtn, FALSE);
-    gtk_label_set_text(GTK_LABEL(a->statusLabel), "Carregando série...");
+    showMainPage(a, "series");
+    setLabelText(a->statusLabel, "Carregando série...");
+    setStatusIcon(a, "…", false);
 
-    startTask(a, TaskKind::Series, [item](Task& task) {
+    startTask(a, TaskKind::Series, "", [item](Task& task) {
         {
             std::lock_guard<std::mutex> lock(task.m);
             task.status = "Carregando série...";
@@ -1227,73 +2380,333 @@ void openSeries(App* a, const Item& item) {
         }
         std::string href = lastPathSegment(item.url);
         auto eps = parseEpisodes(html, href);
-        std::string poster = extractPoster(html);
-        std::string title = findElementText(html, "page-title");
-        std::string meta = findElementText(html, "detail-meta");
+        DetailMetadata metadata = parseDetailMetadata(html, item.title);
         std::lock_guard<std::mutex> lock(task.m);
         task.ok = true;
         task.episodes = std::move(eps);
-        task.poster = poster;
-        task.detailTitle = title;
-        task.detailMeta = meta;
+        task.poster = metadata.posterUrl;
+        task.detailTitle = metadata.title;
+        task.detailMeta = metadata.metaRaw;
+        task.metadata = metadata;
     });
 }
 
-void onBackClicked(App* a) {
-    a->inSeriesPage = false;
-    gtk_stack_set_visible_child_name(GTK_STACK(a->mainStack), "catalog");
-    gtk_widget_set_sensitive(a->downloadBtn, !a->busy);
-    gtk_label_set_text(GTK_LABEL(a->statusLabel), "Pronto");
+// ---------- paths for downloads ----------
+
+std::string filmOutPath(App* a, const std::string& title) {
+    std::string fileName = sanitizeFileName(title) + ".mp4";
+    if (a->settings.createSubfolders)
+        return joinPath(joinPath(a->settings.downloadFolder, sanitizeFileName(title)), fileName);
+    return joinPath(a->settings.downloadFolder, fileName);
 }
 
-void showCatalog(App* a) {
-    if (a->inSeriesPage) {
-        a->inSeriesPage = false;
-        gtk_stack_set_visible_child_name(GTK_STACK(a->mainStack), "catalog");
+std::string episodeFileName(const std::string& seriesTitle, const Episode& ep) {
+    std::string label = "T" + std::to_string(ep.season) + " E" + std::to_string(ep.number);
+    if (!ep.version.empty()) label += " (" + ep.version + ")";
+    return sanitizeFileName(seriesTitle + " - " + label) + ".mp4";
+}
+
+std::string episodeOutPath(App* a, const std::string& seriesTitle, const Episode& ep) {
+    std::string fileName = episodeFileName(seriesTitle, ep);
+    if (a->settings.createSubfolders) {
+        std::string seasonFolder = "Temporada " + std::to_string(ep.season);
+        return joinPath(joinPath(joinPath(a->settings.downloadFolder, sanitizeFileName(seriesTitle)),
+                                 seasonFolder),
+                        fileName);
     }
+    return joinPath(a->settings.downloadFolder, fileName);
 }
 
-void chooseAndDownload(App* a, const std::string& detailUrl, const std::string& suggestedName,
-                       const std::string& posterHint, const std::string& posterNameHint) {
+std::string seriesInfoDirectory(App* a, const std::string& seriesTitle) {
+    if (a->settings.createSubfolders)
+        return joinPath(a->settings.downloadFolder, sanitizeFileName(seriesTitle));
+    return a->settings.downloadFolder;
+}
+
+void startFilmDownload(App* a, const Item& item) {
     if (a->busy) return;
-    GtkWidget* dlg = gtk_file_chooser_dialog_new(
-        "Salvar como", GTK_WINDOW(a->window), GTK_FILE_CHOOSER_ACTION_SAVE,
-        "_Cancelar", GTK_RESPONSE_CANCEL, "_Salvar", GTK_RESPONSE_ACCEPT, nullptr);
-    gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dlg), TRUE);
-    const char* home = std::getenv("HOME");
-    if (!home) home = std::getenv("USERPROFILE");
-    if (home) {
-        std::string downloads = std::string(home) + "/Downloads";
-        gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dlg), downloads.c_str());
+    std::string outPath = filmOutPath(a, item.title);
+    makeDirs(dirName(outPath));
+    showMainPage(a, a->inSeriesPage ? "series" : "home");
+    startTask(a, TaskKind::Download, item.url, [item, outPath](Task& task) {
+        runFilmDownload(task, item, outPath);
+    });
+}
+
+void startEpisodeDownload(App* a, int episodeIndex) {
+    if (a->busy) return;
+    if (episodeIndex < 0 || episodeIndex >= static_cast<int>(a->seriesEpisodes.size())) return;
+    Episode ep = a->seriesEpisodes[static_cast<size_t>(episodeIndex)];
+    std::string outPath = episodeOutPath(a, a->seriesTitle, ep);
+    makeDirs(dirName(outPath));
+    std::string infoDirectory = seriesInfoDirectory(a, a->seriesTitle);
+    DetailMetadata metadata = a->seriesMetadata;
+    std::vector<Episode> allEpisodes = a->seriesEpisodes;
+    std::string seriesTitle = a->seriesTitle;
+    std::string seriesUrl = a->currentSeries.url;
+    std::string posterHint = a->seriesPosterUrl;
+    startTask(a, TaskKind::Download, ep.url,
+              [seriesTitle, seriesUrl, ep, outPath, infoDirectory, metadata, allEpisodes,
+               posterHint](Task& task) {
+                  runEpisodeDownload(task, seriesTitle, seriesUrl, ep, outPath, infoDirectory, metadata,
+                                     allEpisodes, posterHint);
+              });
+}
+
+// ---------- navigation / catalog actions ----------
+
+void onHomeNavClicked(App* a) {
+    a->inSeriesPage = false;
+    showMainPage(a, "home");
+    setStatusIcon(a, "✓", false);
+    if (a->statusLabel) {
+        std::string current = gtk_label_get_text(GTK_LABEL(a->statusLabel));
+        if (current.empty() || current == "Pronto") setLabelText(a->statusLabel, "Pronto");
     }
-    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dlg), suggestedName.c_str());
-    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
-        char* path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
-        std::string outPath = path ? path : "";
-        g_free(path);
-        if (!outPath.empty()) {
-            if (outPath.size() < 4 || toLower(outPath.substr(outPath.size() - 4)) != ".mp4") {
-                outPath += ".mp4";
-            }
-            startTask(a, TaskKind::Download, [detailUrl, outPath, posterHint, posterNameHint](Task& task) {
-                runDownload(task, detailUrl, outPath, posterHint, posterNameHint);
-            });
+}
+
+void refreshLibrary(App* a) {
+    if (!a->libraryList) return;
+    setLabelText(a->libraryFolderLabel, a->settings.downloadFolder);
+    clearContainer(a->libraryList);
+    std::vector<LocalEntry> entries = scanLocalLibrary(a->settings.downloadFolder);
+    if (entries.empty()) {
+        GtkWidget* row = gtk_list_box_row_new();
+        GtkWidget* label = gtk_label_new("Nenhum arquivo .mp4 ou .part nesta pasta.");
+        addClass(label, "dim-label");
+        gtk_container_add(GTK_CONTAINER(row), label);
+        gtk_container_add(GTK_CONTAINER(a->libraryList), row);
+    }
+    for (const LocalEntry& entry : entries) {
+        GtkWidget* row = gtk_list_box_row_new();
+        addClass(row, "episode-row");
+        GtkWidget* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        gtk_container_set_border_width(GTK_CONTAINER(box), 6);
+        std::string text = entry.title + "  ·  " +
+                           (entry.isPart ? "Parcial (.part)" : "Baixado") + "  ·  " +
+                           formatSize(static_cast<double>(entry.size));
+        GtkWidget* label = gtk_label_new(text.c_str());
+        addClass(label, "card-title");
+        gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_hexpand(label, TRUE);
+        gtk_box_pack_start(GTK_BOX(box), label, TRUE, TRUE, 0);
+        GtkWidget* pathLabel = gtk_label_new(entry.path.c_str());
+        addClass(pathLabel, "dim-label");
+        gtk_label_set_xalign(GTK_LABEL(pathLabel), 0.0f);
+        gtk_box_pack_start(GTK_BOX(box), pathLabel, FALSE, FALSE, 0);
+        if (!entry.isPart) {
+            GtkWidget* btn = gtk_button_new_with_label("▶ Assistir");
+            addClass(btn, "btn-primary");
+            g_object_set_data_full(G_OBJECT(btn), "local-path", g_strdup(entry.path.c_str()), g_free);
+            g_signal_connect(btn, "clicked", G_CALLBACK(onCardWatchLocalClicked), a);
+            gtk_box_pack_end(GTK_BOX(box), btn, FALSE, FALSE, 0);
         }
+        gtk_container_add(GTK_CONTAINER(row), box);
+        gtk_container_add(GTK_CONTAINER(a->libraryList), row);
+    }
+    gtk_widget_show_all(a->libraryList);
+    populateLocalDownloads(a);
+}
+
+void onDownloadsNavClicked(App* a) { showMainPage(a, "downloads"); }
+
+void onLibraryNavClicked(App* a) {
+    showMainPage(a, "library");
+    refreshLibrary(a);
+}
+
+void onSettingsNavClicked(App* a) { showMainPage(a, "settings"); }
+
+void applySettingsFromUi(App* a, bool showConfirmation) {
+    const gchar* folderText = gtk_entry_get_text(GTK_ENTRY(a->settingsFolderEntry));
+    std::string folder = trim(folderText ? folderText : "");
+    if (folder.empty()) folder = defaultDownloadFolder();
+    a->settings.downloadFolder = folder;
+    a->settings.createSubfolders =
+        gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->settingsSubfoldersCheck)) != FALSE;
+    makeDirs(a->settings.downloadFolder);
+    saveSettings(a->settings);
+    gtk_entry_set_text(GTK_ENTRY(a->settingsFolderEntry), a->settings.downloadFolder.c_str());
+    if (showConfirmation) setLabelText(a->settingsStatusLabel, "Configurações salvas.");
+    refreshLibrary(a);
+}
+
+void onSettingsFolderActivate(App* a) { applySettingsFromUi(a, true); }
+
+void onSettingsSubfoldersToggled(App* a) { applySettingsFromUi(a, true); }
+
+void onSettingsSelectFolderClicked(App* a) {
+    GtkWidget* dlg = gtk_file_chooser_dialog_new(
+        "Escolher pasta de download", GTK_WINDOW(a->window), GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,
+        "_Cancelar", GTK_RESPONSE_CANCEL, "_Selecionar", GTK_RESPONSE_ACCEPT, nullptr);
+    gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dlg), a->settings.downloadFolder.c_str());
+    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
+        char* folder = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
+        if (folder && *folder) {
+            gtk_entry_set_text(GTK_ENTRY(a->settingsFolderEntry), folder);
+            applySettingsFromUi(a, true);
+        }
+        g_free(folder);
     }
     gtk_widget_destroy(dlg);
 }
 
+void updateTabButtons(App* a) {
+    for (int i = 0; i < 4; ++i) {
+        if (!a->tabButtons[i]) continue;
+        bool active = (i == a->tab) || (i == 3 && std::string(gtk_stack_get_visible_child_name(GTK_STACK(a->mainStack)) ? gtk_stack_get_visible_child_name(GTK_STACK(a->mainStack)) : "") == "library");
+        if (active) addClass(a->tabButtons[i], "pill-active");
+        else removeClass(a->tabButtons[i], "pill-active");
+    }
+}
+
+void refreshListing(App* a) {
+    if (a->busy) return;
+    a->modeSearch = false;
+    a->inSeriesPage = false;
+    showMainPage(a, "home");
+    int page = a->page;
+    int tab = a->tab;
+    std::string label = tab == 0 ? "Todos" : (tab == 1 ? "Filmes" : "Séries");
+    label += " - página " + std::to_string(page);
+    setLabelText(a->pageLabel, label);
+    startTask(a, TaskKind::List, "", [tab, page](Task& task) {
+        {
+            std::lock_guard<std::mutex> lock(task.m);
+            task.status = "Carregando lista...";
+        }
+        ListResult r = tab == 0 ? fetchListingAll(page) : fetchListing(tab == 1 ? 0 : 1, page);
+        std::lock_guard<std::mutex> lock(task.m);
+        task.ok = r.ok;
+        task.message = r.message;
+        task.items = std::move(r.items);
+    });
+}
+
+void onPrevClicked(App* a) {
+    if (a->busy || a->modeSearch || a->page <= 1) return;
+    --a->page;
+    refreshListing(a);
+}
+
+void onNextClicked(App* a) {
+    if (a->busy || a->modeSearch) return;
+    ++a->page;
+    refreshListing(a);
+}
+
+void onSearchClicked(App* a) {
+    if (a->busy) return;
+    std::string query = gtk_entry_get_text(GTK_ENTRY(a->searchEntry));
+    if (trim(query).empty()) {
+        setLabelText(a->statusLabel, "Digite algo para pesquisar.");
+        setStatusIcon(a, "!", true);
+        return;
+    }
+    a->modeSearch = true;
+    a->lastQuery = query;
+    a->inSeriesPage = false;
+    showMainPage(a, "home");
+    setLabelText(a->pageLabel, "Pesquisa");
+    startTask(a, TaskKind::List, "", [query](Task& task) {
+        ListResult r = searchTitles(query, task);
+        std::lock_guard<std::mutex> lock(task.m);
+        task.ok = r.ok;
+        task.message = r.message;
+        task.items = std::move(r.items);
+    });
+}
+
+void rerunCurrentCatalog(App* a) {
+    if (a->modeSearch && !a->lastQuery.empty()) {
+        std::string query = a->lastQuery;
+        a->inSeriesPage = false;
+        showMainPage(a, "home");
+        startTask(a, TaskKind::List, "", [query](Task& task) {
+            ListResult r = searchTitles(query, task);
+            std::lock_guard<std::mutex> lock(task.m);
+            task.ok = r.ok;
+            task.message = r.message;
+            task.items = std::move(r.items);
+        });
+    } else {
+        a->page = 1;
+        refreshListing(a);
+    }
+}
+
+void onTabClicked(GtkButton* btn, gpointer data) {
+    App* a = static_cast<App*>(data);
+    int tab = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "tab-index"));
+    if (tab == 3) {
+        onLibraryNavClicked(a);
+        updateTabButtons(a);
+        return;
+    }
+    if (a->busy) return;
+    a->tab = tab;
+    updateTabButtons(a);
+    a->inSeriesPage = false;
+    showMainPage(a, "home");
+    if (a->modeSearch) {
+        rerunCurrentCatalog(a);
+    } else {
+        a->page = 1;
+        refreshListing(a);
+    }
+}
+
+void onDownloadSeasonClicked(App* a) {
+    if (a->busy || !a->inSeriesPage) return;
+    int seasonIndex = gtk_combo_box_get_active(GTK_COMBO_BOX(a->seasonCombo));
+    if (seasonIndex < 0 || seasonIndex >= static_cast<int>(a->seasons.size())) return;
+    int season = a->seasons[static_cast<size_t>(seasonIndex)];
+    std::vector<Episode> seasonEpisodes;
+    for (const Episode& ep : a->seriesEpisodes)
+        if (ep.season == season) seasonEpisodes.push_back(ep);
+    std::sort(seasonEpisodes.begin(), seasonEpisodes.end(),
+              [](const Episode& lhs, const Episode& rhs) { return lhs.number < rhs.number; });
+    if (seasonEpisodes.empty()) {
+        setLabelText(a->statusLabel, "Nenhum episódio nesta temporada.");
+        return;
+    }
+    std::string seriesTitle = a->seriesTitle;
+    std::string seriesUrl = a->currentSeries.url;
+    std::string posterHint = a->seriesPosterUrl;
+    DetailMetadata metadata = a->seriesMetadata;
+    std::vector<Episode> allEpisodes = a->seriesEpisodes;
+    std::string folder = a->settings.downloadFolder;
+    bool subfolders = a->settings.createSubfolders;
+    makeDirs(folder);
+    startTask(a, TaskKind::Download, seasonEpisodes[0].url,
+              [seriesTitle, seriesUrl, seasonEpisodes, folder, subfolders, metadata, allEpisodes,
+               posterHint](Task& task) {
+                  runSeasonDownload(task, seriesTitle, seriesUrl, seasonEpisodes, folder, subfolders,
+                                    metadata, allEpisodes, posterHint);
+              });
+}
+
+void onBackClicked(App* a) {
+    a->inSeriesPage = false;
+    showMainPage(a, "home");
+    setLabelText(a->statusLabel, "Pronto");
+    setStatusIcon(a, "✓", false);
+}
+
 void onEpisodeDownloadClicked(GtkButton* btn, gpointer data) {
+    App* a = static_cast<App*>(data);
+    int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "ep-index"));
+    startEpisodeDownload(a, idx);
+}
+
+void onEpisodeWatchClicked(GtkButton* btn, gpointer data) {
     App* a = static_cast<App*>(data);
     if (a->busy) return;
     int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "ep-index"));
     if (idx < 0 || idx >= static_cast<int>(a->seriesEpisodes.size())) return;
-    const Episode& ep = a->seriesEpisodes[idx];
-    std::string label = "T" + std::to_string(ep.season) + " E" + std::to_string(ep.number);
-    if (!ep.version.empty()) label += " (" + ep.version + ")";
-    std::string name = sanitizeFileName(a->seriesTitle + " - " + label) + ".mp4";
-    std::string posterName = sanitizeFileName(a->seriesTitle) + "-poster.jpg";
-    chooseAndDownload(a, ep.url, name, a->seriesPosterUrl, posterName);
+    const Episode& ep = a->seriesEpisodes[static_cast<size_t>(idx)];
+    watchDetailUrl(a, ep.url, a->seriesTitle + " " + ep.label);
 }
 
 void onSeasonChanged(GtkComboBox* combo, gpointer data) {
@@ -1301,16 +2714,37 @@ void onSeasonChanged(GtkComboBox* combo, gpointer data) {
     if (a->updatingSeasons) return;
     int idx = gtk_combo_box_get_active(combo);
     if (idx < 0 || idx >= static_cast<int>(a->seasons.size())) return;
-    populateEpisodesForSeason(a, a->seasons[idx]);
+    populateEpisodesForSeason(a, a->seasons[static_cast<size_t>(idx)]);
 }
 
-void onDownloadClicked(App* a) {
+void onCardDownloadClicked(GtkButton* btn, gpointer data) {
+    App* a = static_cast<App*>(data);
     if (a->busy) return;
-    if (a->inSeriesPage) return;
-    if (a->selectedUrl.empty()) {
-        gtk_label_set_text(GTK_LABEL(a->statusLabel), "Selecione um filme ou série.");
-        return;
+    int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "item-index"));
+    if (idx < 0 || idx >= static_cast<int>(a->items.size())) return;
+    const Item& it = a->items[static_cast<size_t>(idx)];
+    updateSelectedFromItem(a, it);
+    updateHero(a);
+    if (it.type == "Série") openSeries(a, it);
+    else startFilmDownload(a, it);
+}
+
+void onCardWatchLocalClicked(GtkButton* btn, gpointer data) {
+    App* a = static_cast<App*>(data);
+    const gchar* path = static_cast<const gchar*>(g_object_get_data(G_OBJECT(btn), "local-path"));
+    if (!path || !*path) return;
+    if (spawnInPlayer(path)) {
+        setLabelText(a->statusLabel, std::string("Abrindo no player externo: ") + baseName(path));
+        setStatusIcon(a, "✓", false);
+    } else {
+        setLabelText(a->statusLabel,
+                     "Nenhum player encontrado (mpv, vlc, totem, gst-play-1.0). Instale um player para assistir.");
+        setStatusIcon(a, "!", true);
     }
+}
+
+void onHeroDownloadClicked(App* a) {
+    if (a->busy || a->selectedUrl.empty()) return;
     if (a->selectedType == "Série") {
         for (const auto& it : a->items) {
             if (it.url == a->selectedUrl) {
@@ -1318,69 +2752,51 @@ void onDownloadClicked(App* a) {
                 return;
             }
         }
+        Item item;
+        item.title = a->selectedTitle;
+        item.meta = a->selectedMeta;
+        item.type = a->selectedType;
+        item.url = a->selectedUrl;
+        item.poster = a->selectedPoster;
+        openSeries(a, item);
         return;
     }
-    std::string name = sanitizeFileName(a->selectedTitle) + ".mp4";
-    chooseAndDownload(a, a->selectedUrl, name, "", "");
+    Item item;
+    item.title = a->selectedTitle;
+    item.meta = a->selectedMeta;
+    item.type = a->selectedType;
+    item.url = a->selectedUrl;
+    item.poster = a->selectedPoster;
+    startFilmDownload(a, item);
 }
 
-void onSearchClicked(App* a) {
-    if (a->busy) return;
-    std::string q = gtk_entry_get_text(GTK_ENTRY(a->searchEntry));
-    if (trim(q).empty()) {
-        gtk_label_set_text(GTK_LABEL(a->statusLabel), "Digite algo para pesquisar.");
+void onHeroWatchClicked(App* a) {
+    if (a->busy || a->selectedUrl.empty()) return;
+    if (a->selectedType == "Série") {
+        onHeroDownloadClicked(a);
         return;
     }
-    showCatalog(a);
-    gtk_label_set_text(GTK_LABEL(a->pageLabel), "Pesquisa");
-    startTask(a, TaskKind::List, [q](Task& task) {
-        ListResult r = searchTitles(q, task);
-        std::lock_guard<std::mutex> lock(task.m);
-        task.ok = r.ok;
-        task.message = r.message;
-        task.items = std::move(r.items);
-    });
+    watchDetailUrl(a, a->selectedUrl, a->selectedTitle);
 }
 
-void refreshListing(App* a) {
-    if (a->busy) return;
-    showCatalog(a);
-    int kind = gtk_combo_box_get_active(GTK_COMBO_BOX(a->typeCombo));
-    if (kind < 0) kind = 0;
-    a->kind = kind;
-    int page = a->page;
-    std::string label = std::string(kind == 0 ? "Filmes" : "Séries") +
-                        " - página " + std::to_string(page);
-    gtk_label_set_text(GTK_LABEL(a->pageLabel), label.c_str());
-    startTask(a, TaskKind::List, [kind, page](Task& task) {
-        {
-            std::lock_guard<std::mutex> lock(task.m);
-            task.status = "Carregando lista...";
-        }
-        ListResult r = fetchListing(kind, page);
-        std::lock_guard<std::mutex> lock(task.m);
-        task.ok = r.ok;
-        task.message = r.message;
-        task.items = std::move(r.items);
-    });
-}
-
-void onListClicked(App* a) {
-    if (a->busy) return;
-    a->page = 1;
-    refreshListing(a);
-}
-
-void onPrevClicked(App* a) {
-    if (a->busy || a->page <= 1) return;
-    --a->page;
-    refreshListing(a);
-}
-
-void onNextClicked(App* a) {
-    if (a->busy) return;
-    ++a->page;
-    refreshListing(a);
+void onHeroPosterClicked(App* a) {
+    if (a->selectedPoster.empty()) {
+        setLabelText(a->statusLabel, "Este título não tem pôster disponível.");
+        setStatusIcon(a, "!", true);
+        return;
+    }
+    GtkWidget* dialogWindow = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(dialogWindow), a->selectedTitle.c_str());
+    gtk_window_set_transient_for(GTK_WINDOW(dialogWindow), GTK_WINDOW(a->window));
+    gtk_window_set_default_size(GTK_WINDOW(dialogWindow), 360, 560);
+    gtk_window_set_position(GTK_WINDOW(dialogWindow), GTK_WIN_POS_CENTER_ON_PARENT);
+    GtkWidget* scrolled = gtk_scrolled_window_new(nullptr, nullptr);
+    GtkWidget* image = gtk_image_new();
+    setImagePlaceholder(image);
+    gtk_container_add(GTK_CONTAINER(scrolled), image);
+    gtk_container_add(GTK_CONTAINER(dialogWindow), scrolled);
+    gtk_widget_show_all(dialogWindow);
+    requestImageMode(image, a->selectedPoster, kImagePosterLarge);
 }
 
 void onListSelectionChanged(GtkTreeSelection* sel, gpointer data) {
@@ -1388,21 +2804,26 @@ void onListSelectionChanged(GtkTreeSelection* sel, gpointer data) {
     GtkTreeModel* model = nullptr;
     GtkTreeIter iter;
     if (!gtk_tree_selection_get_selected(sel, &model, &iter)) return;
-    gchar *title = nullptr, *type = nullptr, *url = nullptr;
+    gchar* title = nullptr;
+    gchar* type = nullptr;
+    gchar* url = nullptr;
     gtk_tree_model_get(model, &iter, 0, &title, 2, &type, 3, &url, -1);
     a->selectedTitle = title ? title : "";
     a->selectedType = type ? type : "";
     a->selectedUrl = url ? url : "";
     a->selectedPoster.clear();
+    a->selectedMeta.clear();
     g_free(title);
     g_free(type);
     g_free(url);
     for (const auto& it : a->items) {
         if (it.url == a->selectedUrl) {
             a->selectedPoster = it.poster;
+            a->selectedMeta = it.meta;
             break;
         }
     }
+    updateHero(a);
 }
 
 void onListRowActivated(GtkTreeView*, GtkTreePath*, GtkTreeViewColumn*, gpointer data) {
@@ -1416,7 +2837,7 @@ void onListRowActivated(GtkTreeView*, GtkTreePath*, GtkTreeViewColumn*, gpointer
             }
         }
     } else {
-        onDownloadClicked(a);
+        onHeroDownloadClicked(a);
     }
 }
 
@@ -1427,7 +2848,8 @@ void onFlowSelectionChanged(GtkFlowBox* box, gpointer data) {
         GtkFlowBoxChild* child = GTK_FLOW_BOX_CHILD(sel->data);
         int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(child), "item-index"));
         if (idx >= 0 && idx < static_cast<int>(a->items.size())) {
-            updateSelectedFromItem(a, a->items[idx]);
+            updateSelectedFromItem(a, a->items[static_cast<size_t>(idx)]);
+            updateHero(a);
         }
         g_list_free(sel);
     }
@@ -1437,25 +2859,116 @@ void onFlowChildActivated(GtkFlowBox*, GtkFlowBoxChild* child, gpointer data) {
     App* a = static_cast<App*>(data);
     int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(child), "item-index"));
     if (idx < 0 || idx >= static_cast<int>(a->items.size())) return;
-    const Item& it = a->items[idx];
+    const Item& it = a->items[static_cast<size_t>(idx)];
+    updateSelectedFromItem(a, it);
+    updateHero(a);
     if (it.type == "Série") openSeries(a, it);
 }
 
 void onViewToggle(GtkButton* btn, gpointer data) {
     App* a = static_cast<App*>(data);
-    a->posterView = !a->posterView;
-    gtk_stack_set_visible_child_name(GTK_STACK(a->viewStack), a->posterView ? "posters" : "list");
-    gtk_button_set_label(btn, a->posterView ? "Ver: Lista" : "Ver: Pôster");
+    a->listViewMode = !a->listViewMode;
+    if (a->listViewMode) {
+        gtk_stack_set_visible_child_name(GTK_STACK(a->viewStack), "list");
+        gtk_button_set_label(btn, "Ver: Grade");
+    } else {
+        gtk_stack_set_visible_child_name(GTK_STACK(a->viewStack), "posters");
+        gtk_button_set_label(btn, "Ver: Lista");
+    }
 }
+
+// ---------- filters ----------
+
+std::string activeGenreSlugFromCombo(App* a) {
+    const gchar* id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(a->filterGenreCombo));
+    std::string slug = id ? id : "";
+    return slug;
+}
+
+void populateGenreCombo(App* a) {
+    std::string previousSlug = activeGenreSlugFromCombo(a);
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(a->filterGenreCombo));
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(a->filterGenreCombo), "", "Todos os gêneros");
+    for (const GenreOption& option : a->genreOptions)
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(a->filterGenreCombo), option.slug.c_str(),
+                                  option.label.c_str());
+    int activeIndex = 0;
+    for (int i = 0; i < static_cast<int>(a->genreOptions.size()); ++i) {
+        if (a->genreOptions[static_cast<size_t>(i)].slug == previousSlug) activeIndex = i + 1;
+    }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(a->filterGenreCombo), activeIndex);
+}
+
+void startGenreFetch(App* a) {
+    if (a->genresRequested) return;
+    a->genresRequested = true;
+    // Busca gêneros em segundo plano usando a mesma Task (quando a UI estiver livre
+    // o timer encadeia esta chamada após a listagem inicial).
+    startTask(a, TaskKind::Genres, "", [](Task& task) {
+        std::vector<GenreOption> options = fetchGenreOptions();
+        std::lock_guard<std::mutex> lock(task.m);
+        task.ok = true;
+        task.genreOptions = std::move(options);
+    });
+}
+
+void onFilterToggleClicked(App* a) {
+    if (a->filterPopover) gtk_popover_popup(GTK_POPOVER(a->filterPopover));
+}
+
+void onFilterApplyClicked(App* a) {
+    if (a->busy) return;
+    if (a->filterPopover) gtk_popover_popdown(GTK_POPOVER(a->filterPopover));
+    std::string yearFilter = gtk_entry_get_text(GTK_ENTRY(a->filterYearEntry));
+    std::string genreSlug = activeGenreSlugFromCombo(a);
+    std::string actorFilter = gtk_entry_get_text(GTK_ENTRY(a->filterActorEntry));
+    if (trim(yearFilter).empty() && genreSlug.empty() && trim(actorFilter).empty()) {
+        setLabelText(a->statusLabel, "Nenhum filtro preenchido. Use Limpar filtros para recarregar.");
+        return;
+    }
+    a->inSeriesPage = false;
+    showMainPage(a, "home");
+    std::vector<Item> baseItems = a->items;
+    int tabKind = a->modeSearch ? 0 : a->tab;
+    std::string query = a->modeSearch ? a->lastQuery : "";
+    startTask(a, TaskKind::List, "", [baseItems, tabKind, query, yearFilter, genreSlug,
+                                      actorFilter](Task& task) {
+        {
+            std::lock_guard<std::mutex> lock(task.m);
+            task.status = "Aplicando filtros...";
+        }
+        ListResult r = applyFilters(task, baseItems, tabKind, query, yearFilter, genreSlug, actorFilter);
+        std::lock_guard<std::mutex> lock(task.m);
+        task.ok = r.ok;
+        task.message = r.message;
+        task.items = std::move(r.items);
+    });
+}
+
+void onFilterClearClicked(App* a) {
+    if (a->busy) return;
+    gtk_entry_set_text(GTK_ENTRY(a->filterYearEntry), "");
+    gtk_entry_set_text(GTK_ENTRY(a->filterActorEntry), "");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(a->filterGenreCombo), 0);
+    if (a->filterPopover) gtk_popover_popdown(GTK_POPOVER(a->filterPopover));
+    setLabelText(a->statusLabel, "Filtros limpos.");
+    rerunCurrentCatalog(a);
+}
+
+void onLibraryRefreshClicked(App* a) { refreshLibrary(a); }
+
+// ---------- timer ----------
 
 gboolean onTimer(gpointer data) {
     App* a = static_cast<App*>(data);
     bool active = false, done = false, ok = false;
     TaskKind kind = TaskKind::None;
     double progress = -1.0;
-    std::string status, info, message, poster, detailTitle, detailMeta;
+    std::string status, info, message, poster, detailTitle, detailMeta, speedText, downloadingUrl;
+    DetailMetadata metadata;
     std::vector<Item> items;
     std::vector<Episode> episodes;
+    std::vector<GenreOption> genreOptions;
     {
         std::lock_guard<std::mutex> lock(a->task.m);
         active = a->task.active;
@@ -1466,22 +2979,45 @@ gboolean onTimer(gpointer data) {
         status = a->task.status;
         info = a->task.info;
         message = a->task.message;
+        speedText = a->task.speedText;
+        downloadingUrl = a->task.downloadingUrl;
         if (done) {
             items = a->task.items;
             episodes = a->task.episodes;
             poster = a->task.poster;
             detailTitle = a->task.detailTitle;
             detailMeta = a->task.detailMeta;
+            metadata = a->task.metadata;
+            genreOptions = a->task.genreOptions;
         }
     }
     if (!active) return G_SOURCE_CONTINUE;
-    if (!status.empty()) gtk_label_set_text(GTK_LABEL(a->statusLabel), status.c_str());
-    if (!info.empty()) {
-        gtk_label_set_text(GTK_LABEL(a->infoLabel), info.c_str());
-        gtk_widget_set_visible(a->infoLabel, TRUE);
+    if (!status.empty()) {
+        setLabelText(a->statusLabel, status);
+        if (kind == TaskKind::Download) setLabelText(a->downloadsStatusLabel, status);
     }
-    if (progress >= 0.0) gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(a->progress), progress);
-    else if (done) gtk_progress_bar_pulse(GTK_PROGRESS_BAR(a->progress));
+    if (!info.empty()) {
+        setLabelText(a->infoLabel, info);
+        gtk_widget_set_visible(a->infoLabel, TRUE);
+        if (kind == TaskKind::Download) setLabelText(a->downloadsInfoLabel, info);
+    }
+    if (progress >= 0.0) {
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(a->progress), progress);
+        if (a->downloadsProgress)
+            gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(a->downloadsProgress), progress);
+    } else if (done) {
+        gtk_progress_bar_pulse(GTK_PROGRESS_BAR(a->progress));
+    }
+    if (!speedText.empty() && kind == TaskKind::Download) {
+        setLabelText(a->speedLabel, "↓ " + speedText + " · 1 download ativo");
+    }
+    for (const auto& entry : a->cardProgressByUrl) {
+        bool isActiveCard = kind == TaskKind::Download && !downloadingUrl.empty() &&
+                            entry.first == downloadingUrl;
+        gtk_widget_set_visible(entry.second, isActiveCard);
+        if (isActiveCard && progress >= 0.0)
+            gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(entry.second), progress);
+    }
     if (!done) return G_SOURCE_CONTINUE;
 
     {
@@ -1490,43 +3026,60 @@ gboolean onTimer(gpointer data) {
         a->task.done = false;
     }
     setBusy(a, false);
+    setLabelText(a->speedLabel, "");
 
     if (kind == TaskKind::List) {
-        if (ok) fillListStore(a, items);
+        if (ok) {
+            std::vector<Item> displayItems = items;
+            if (a->modeSearch && a->tab != 0) {
+                std::string wantedType = a->tab == 1 ? "Filme" : "Série";
+                std::vector<Item> filtered;
+                for (const Item& it : displayItems)
+                    if (it.type == wantedType) filtered.push_back(it);
+                displayItems = filtered;
+            }
+            fillListStore(a, displayItems);
+        }
+        if (!a->genresLoaded && !a->genresRequested) startGenreFetch(a);
+    } else if (kind == TaskKind::Genres) {
+        a->genreOptions = genreOptions;
+        a->genresLoaded = true;
+        populateGenreCombo(a);
     } else if (kind == TaskKind::Series) {
         if (ok) {
+            a->seriesMetadata = metadata;
             if (!detailTitle.empty()) a->seriesTitle = detailTitle;
             if (!detailMeta.empty()) a->seriesMeta = detailMeta;
             if (!poster.empty()) {
                 a->seriesPosterUrl = poster;
                 if (a->inSeriesPage) {
                     setImagePlaceholder(a->seriesPoster);
-                    requestImage(a->seriesPoster, poster);
+                    requestImageMode(a->seriesPoster, poster, kImagePortraitBig);
                 }
             }
             if (a->inSeriesPage) {
-                gtk_label_set_markup(GTK_LABEL(a->seriesTitleLabel),
-                                     ("<span size='x-large' weight='bold'>" + escapeMarkup(a->seriesTitle) + "</span>").c_str());
-                gtk_label_set_text(GTK_LABEL(a->seriesMetaLabel), a->seriesMeta.c_str());
+                gtk_label_set_markup(
+                    GTK_LABEL(a->seriesTitleLabel),
+                    ("<span size='x-large' weight='bold' color='#FFFFFF'>" + escapeMarkup(a->seriesTitle) + "</span>").c_str());
+                setLabelText(a->seriesMetaLabel, a->seriesMeta);
+                setLabelText(a->seriesSynopsisLabel, metadata.synopsis);
+                gtk_widget_set_visible(a->seriesSynopsisLabel, !metadata.synopsis.empty());
             }
             a->seriesEpisodes = episodes;
             a->seasons.clear();
             for (const auto& ep : episodes) {
-                if (std::find(a->seasons.begin(), a->seasons.end(), ep.season) == a->seasons.end()) {
+                if (std::find(a->seasons.begin(), a->seasons.end(), ep.season) == a->seasons.end())
                     a->seasons.push_back(ep.season);
-                }
             }
             std::sort(a->seasons.begin(), a->seasons.end());
             a->updatingSeasons = true;
             gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(a->seasonCombo));
-            for (int s : a->seasons) {
-                std::string label = "Temporada " + std::to_string(s);
+            for (int season : a->seasons) {
+                std::string label = "Temporada " + std::to_string(season);
                 gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(a->seasonCombo),
-                                          std::to_string(s).c_str(), label.c_str());
+                                          std::to_string(season).c_str(), label.c_str());
             }
-            if (!a->seasons.empty()) {
-                gtk_combo_box_set_active(GTK_COMBO_BOX(a->seasonCombo), 0);
-            }
+            if (!a->seasons.empty()) gtk_combo_box_set_active(GTK_COMBO_BOX(a->seasonCombo), 0);
             a->updatingSeasons = false;
             clearContainer(a->episodesList);
             if (a->seasons.empty()) {
@@ -1541,19 +3094,137 @@ gboolean onTimer(gpointer data) {
             }
         }
     } else if (kind == TaskKind::Download) {
-        // nothing else to update
+        std::string historyEntry = message.empty() ? info : message;
+        if (!historyEntry.empty()) {
+            a->downloadHistory.push_back(historyEntry);
+            if (a->downloadsHistory) {
+                GtkWidget* row = gtk_list_box_row_new();
+                GtkWidget* label = gtk_label_new(historyEntry.c_str());
+                gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+                gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+                gtk_container_add(GTK_CONTAINER(row), label);
+                gtk_container_add(GTK_CONTAINER(a->downloadsHistory), row);
+                gtk_widget_show_all(a->downloadsHistory);
+            }
+        }
+        populateLocalDownloads(a);
+        refreshLibrary(a);
     }
 
     if (progress >= 1.0) gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(a->progress), 1.0);
+    bool hasError = message.find("Erro") != std::string::npos || message.find("Falha") != std::string::npos ||
+                    message.find("Nenhum") != std::string::npos;
     if (!message.empty()) {
-        gtk_label_set_text(GTK_LABEL(a->statusLabel), message.c_str());
+        setLabelText(a->statusLabel, message);
+        setStatusIcon(a, hasError ? "!" : "✓", hasError);
     } else if (kind == TaskKind::Series && ok) {
-        gtk_label_set_text(GTK_LABEL(a->statusLabel), "Série carregada. Escolha um episódio para baixar.");
+        setLabelText(a->statusLabel, "Série carregada. Escolha um episódio para baixar ou assistir.");
+        setStatusIcon(a, "✓", false);
     } else if (ok) {
-        gtk_label_set_text(GTK_LABEL(a->statusLabel), "Pronto");
+        setLabelText(a->statusLabel, "Pronto");
+        setStatusIcon(a, "✓", false);
     }
     return G_SOURCE_CONTINUE;
 }
+
+const char* kAppCss = R"CSS(
+window { background-color: #0B0B0B; color: #FFFFFF; }
+.sidebar { background-color: #141414; border-right: 1px solid #262626; }
+.logo-box { padding: 18px 14px 10px 14px; }
+.logo-letter { color: #E50914; font-size: 36px; font-weight: bold; }
+.logo-text { color: #FFFFFF; font-size: 15px; font-weight: bold; }
+.sidebar-item {
+  background: transparent; border: none; box-shadow: none;
+  border-radius: 0 8px 8px 0; padding: 9px 6px; color: #CCCCCC;
+  border-left: 3px solid transparent;
+}
+.sidebar-item button, .sidebar-item label { color: #CCCCCC; }
+.sidebar-item:hover { background-color: #1A1A1A; }
+.sidebar-active { background-color: #262626; border-left: 3px solid #E50914; }
+.sidebar-active label { color: #E50914; font-weight: bold; }
+.header-bar { background-color: #141414; border-bottom: 1px solid #262626; padding: 10px 16px; }
+.search-entry {
+  background-color: #1A1A1A; border: 1px solid #262626; border-radius: 8px;
+  color: #FFFFFF; padding: 7px 10px;
+}
+.search-entry entry, entry.search-entry { background-color: #1A1A1A; color: #FFFFFF; }
+entry { background-color: #1A1A1A; border: 1px solid #262626; border-radius: 8px; color: #FFFFFF; padding: 6px 8px; }
+entry:focus { border-color: #E50914; }
+.btn-primary {
+  background-color: #E50914; background-image: none; border: 1px solid #E50914;
+  border-radius: 8px; color: #FFFFFF; padding: 7px 14px; font-weight: bold;
+  box-shadow: none;
+}
+.btn-primary label { color: #FFFFFF; font-weight: bold; }
+.btn-primary:hover { background-color: #F6121D; }
+.btn-primary:disabled { background-color: #3A3A3A; border-color: #3A3A3A; }
+.btn-dark {
+  background-color: #262626; background-image: none; border: 1px solid #333333;
+  border-radius: 8px; color: #FFFFFF; padding: 7px 14px; box-shadow: none;
+}
+.btn-dark label { color: #FFFFFF; }
+.btn-card { padding: 4px 10px; font-size: 12px; border-radius: 6px; }
+.hero-frame { background-color: #141414; border: 1px solid #262626; border-radius: 12px; }
+.hero-text-bg { background-color: rgba(0,0,0,0.62); border-radius: 10px; padding: 16px 20px; }
+.card-image { background-color: #1A1A1A; }
+.hero-meta { color: #F5C518; font-size: 13px; }
+.hero-sub { color: #CCCCCC; font-size: 13px; }
+.pill-container {
+  background-color: #141414; border: 1px solid #262626; border-radius: 999px; padding: 3px;
+}
+.pill-tab {
+  background: transparent; background-image: none; border: none; box-shadow: none;
+  border-radius: 999px; padding: 6px 16px; color: #AAAAAA;
+}
+.pill-tab label { color: #AAAAAA; }
+.pill-active { background-color: #333333; }
+.pill-active label { color: #FFFFFF; font-weight: bold; }
+.section-title { color: #FFFFFF; font-size: 17px; font-weight: bold; }
+.card-title { color: #FFFFFF; font-weight: bold; font-size: 13px; }
+.card-subtitle { color: #999999; font-size: 12px; }
+.dim-label { color: #999999; font-size: 12px; }
+.type-badge {
+  background-color: #E50914; color: #FFFFFF; border-radius: 6px;
+  padding: 3px 8px; font-size: 11px; font-weight: bold;
+}
+.state-download, .state-done {
+  border-radius: 999px; padding: 3px 0; font-weight: bold; font-size: 13px;
+}
+.state-download { background-color: rgba(20,20,20,0.85); color: #FFFFFF; }
+.state-done { background-color: #1DB954; color: #FFFFFF; }
+.card-progress trough { background-color: rgba(38,38,38,0.85); border: none; }
+.card-progress progress { background-color: #E50914; border: none; }
+progressbar trough { background-color: #262626; border: none; border-radius: 4px; }
+progressbar progress { background-color: #E50914; border: none; border-radius: 4px; }
+.status-bar { background-color: #141414; border-top: 1px solid #262626; padding: 8px 14px; }
+.status-ok { color: #1DB954; font-weight: bold; }
+.status-error { color: #E50914; font-weight: bold; }
+.status-text { color: #CCCCCC; font-size: 13px; }
+.speed-text { color: #999999; font-size: 12px; }
+.info-text { color: #999999; font-size: 12px; }
+.episode-row { background-color: #141414; border-bottom: 1px solid #262626; }
+.episode-row:hover { background-color: #1A1A1A; }
+listbox, list { background-color: #0B0B0B; }
+list row { background-color: #141414; }
+flowboxchild { background-color: transparent; border-radius: 10px; padding: 4px; }
+flowboxchild:selected { background-color: #1A1A1A; box-shadow: inset 0 0 0 2px #E50914; color: #FFFFFF; }
+flowboxchild:selected label { color: #FFFFFF; }
+treeview { background-color: #141414; color: #FFFFFF; }
+treeview:selected { background-color: #262626; color: #FFFFFF; }
+treeview header button { background-color: #1A1A1A; background-image: none; color: #CCCCCC; border-bottom: 1px solid #262626; }
+treeview header button label { color: #CCCCCC; }
+popover { background-color: #141414; border: 1px solid #262626; border-radius: 10px; }
+popover label { color: #FFFFFF; }
+combobox button, combobox > button { background-color: #1A1A1A; background-image: none; border: 1px solid #262626; border-radius: 8px; color: #FFFFFF; box-shadow: none; }
+combobox button label, combobox > button label { color: #FFFFFF; }
+combobox arrow { color: #FFFFFF; }
+scrolledwindow { background-color: #0B0B0B; }
+scrolledwindow viewport { background-color: #0B0B0B; }
+viewport { background-color: #0B0B0B; }
+checkbutton label { color: #CCCCCC; }
+scrollbar { background-color: #141414; }
+scrollbar slider { background-color: #333333; border-radius: 6px; }
+)CSS";
 
 }  // namespace
 
@@ -1562,64 +3233,196 @@ int main(int argc, char** argv) {
     gtk_init(&argc, &argv);
 
     App app;
+    app.settings = loadSettings();
+    makeDirs(app.settings.downloadFolder);
+
+    GtkCssProvider* provider = gtk_css_provider_new();
+    GError* cssError = nullptr;
+    gtk_css_provider_load_from_data(provider, kAppCss, -1, &cssError);
+    if (cssError) g_error_free(cssError);
+    gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), GTK_STYLE_PROVIDER(provider),
+                                              GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(provider);
 
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(app.window), "Saimo TV Downloader");
-    gtk_window_set_default_size(GTK_WINDOW(app.window), 920, 700);
+    gtk_window_set_default_size(GTK_WINDOW(app.window), 1280, 820);
     g_signal_connect(app.window, "destroy", G_CALLBACK(gtk_main_quit), nullptr);
-    gtk_container_set_border_width(GTK_CONTAINER(app.window), 8);
 
-    GtkWidget* vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    gtk_container_add(GTK_CONTAINER(app.window), vbox);
+    GtkWidget* rootBox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(app.window), rootBox);
 
-    // Top search bar
-    GtkWidget* top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    gtk_box_pack_start(GTK_BOX(vbox), top, FALSE, FALSE, 0);
+    // Header: busca à direita (título fica na sidebar, sem duplicar).
+    GtkWidget* header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    addClass(header, "header-bar");
+    GtkWidget* headerSpacer = gtk_label_new("");
+    gtk_widget_set_hexpand(headerSpacer, TRUE);
+    gtk_box_pack_start(GTK_BOX(header), headerSpacer, TRUE, TRUE, 0);
     app.searchEntry = gtk_search_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(app.searchEntry), "Pesquisar filme ou série...");
-    gtk_widget_set_hexpand(app.searchEntry, TRUE);
-    gtk_box_pack_start(GTK_BOX(top), app.searchEntry, TRUE, TRUE, 0);
+    addClass(app.searchEntry, "search-entry");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app.searchEntry), "Pesquisar filme ou séries...");
+    gtk_widget_set_size_request(app.searchEntry, 340, -1);
     g_signal_connect_swapped(app.searchEntry, "activate", G_CALLBACK(onSearchClicked), &app);
+    gtk_box_pack_start(GTK_BOX(header), app.searchEntry, FALSE, FALSE, 0);
+    app.filterBtn = gtk_button_new_with_label("Filtros");
+    addClass(app.filterBtn, "btn-dark");
+    g_signal_connect_swapped(app.filterBtn, "clicked", G_CALLBACK(onFilterToggleClicked), &app);
+    gtk_box_pack_start(GTK_BOX(header), app.filterBtn, FALSE, FALSE, 0);
     app.searchBtn = gtk_button_new_with_label("Pesquisar");
+    addClass(app.searchBtn, "btn-primary");
     g_signal_connect_swapped(app.searchBtn, "clicked", G_CALLBACK(onSearchClicked), &app);
-    gtk_box_pack_start(GTK_BOX(top), app.searchBtn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(header), app.searchBtn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(rootBox), header, FALSE, FALSE, 0);
 
-    // List controls
-    GtkWidget* bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    gtk_box_pack_start(GTK_BOX(vbox), bar, FALSE, FALSE, 0);
-    app.typeCombo = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.typeCombo), "Filmes");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.typeCombo), "Séries");
-    gtk_combo_box_set_active(GTK_COMBO_BOX(app.typeCombo), 0);
-    gtk_box_pack_start(GTK_BOX(bar), app.typeCombo, FALSE, FALSE, 0);
-    app.listBtn = gtk_button_new_with_label("Listar");
-    g_signal_connect_swapped(app.listBtn, "clicked", G_CALLBACK(onListClicked), &app);
-    gtk_box_pack_start(GTK_BOX(bar), app.listBtn, FALSE, FALSE, 0);
-    app.prevBtn = gtk_button_new_with_label("‹ Anterior");
-    g_signal_connect_swapped(app.prevBtn, "clicked", G_CALLBACK(onPrevClicked), &app);
-    gtk_box_pack_start(GTK_BOX(bar), app.prevBtn, FALSE, FALSE, 0);
-    app.pageLabel = gtk_label_new("Filmes");
-    gtk_box_pack_start(GTK_BOX(bar), app.pageLabel, FALSE, FALSE, 6);
-    app.nextBtn = gtk_button_new_with_label("Próxima ›");
-    g_signal_connect_swapped(app.nextBtn, "clicked", G_CALLBACK(onNextClicked), &app);
-    gtk_box_pack_start(GTK_BOX(bar), app.nextBtn, FALSE, FALSE, 0);
+    GtkWidget* bodyBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_box_pack_start(GTK_BOX(rootBox), bodyBox, TRUE, TRUE, 0);
 
-    app.downloadBtn = gtk_button_new_with_label("Baixar selecionado");
-    g_signal_connect_swapped(app.downloadBtn, "clicked", G_CALLBACK(onDownloadClicked), &app);
-    gtk_box_pack_end(GTK_BOX(bar), app.downloadBtn, FALSE, FALSE, 0);
-    app.viewBtn = gtk_button_new_with_label("Ver: Pôster");
-    g_signal_connect(app.viewBtn, "clicked", G_CALLBACK(onViewToggle), &app);
-    gtk_box_pack_end(GTK_BOX(bar), app.viewBtn, FALSE, FALSE, 0);
+    // Sidebar
+    GtkWidget* sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    addClass(sidebar, "sidebar");
+    gtk_widget_set_size_request(sidebar, 200, -1);
+    GtkWidget* logoBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    addClass(logoBox, "logo-box");
+    GtkWidget* logoLetter = gtk_label_new("N");
+    addClass(logoLetter, "logo-letter");
+    gtk_box_pack_start(GTK_BOX(logoBox), logoLetter, FALSE, FALSE, 0);
+    GtkWidget* logoText = gtk_label_new("Saimo TV Downloader");
+    addClass(logoText, "logo-text");
+    gtk_label_set_line_wrap(GTK_LABEL(logoText), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(logoText), 13);
+    gtk_box_pack_start(GTK_BOX(logoBox), logoText, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(sidebar), logoBox, FALSE, FALSE, 0);
 
-    // Main stack: catalog / series detail
+    app.navHomeBtn = makeNavButton(&app, "user-home", "Home");
+    g_signal_connect_swapped(app.navHomeBtn, "clicked", G_CALLBACK(onHomeNavClicked), &app);
+    gtk_box_pack_start(GTK_BOX(sidebar), app.navHomeBtn, FALSE, FALSE, 0);
+    app.navDownloadsBtn = makeNavButton(&app, "document-save", "Downloads");
+    g_signal_connect_swapped(app.navDownloadsBtn, "clicked", G_CALLBACK(onDownloadsNavClicked), &app);
+    gtk_box_pack_start(GTK_BOX(sidebar), app.navDownloadsBtn, FALSE, FALSE, 0);
+    app.navLibraryBtn = makeNavButton(&app, "folder", "Library");
+    g_signal_connect_swapped(app.navLibraryBtn, "clicked", G_CALLBACK(onLibraryNavClicked), &app);
+    gtk_box_pack_start(GTK_BOX(sidebar), app.navLibraryBtn, FALSE, FALSE, 0);
+    app.navSettingsBtn = makeNavButton(&app, "preferences-system", "Settings");
+    g_signal_connect_swapped(app.navSettingsBtn, "clicked", G_CALLBACK(onSettingsNavClicked), &app);
+    gtk_box_pack_start(GTK_BOX(sidebar), app.navSettingsBtn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(bodyBox), sidebar, FALSE, FALSE, 0);
+
     app.mainStack = gtk_stack_new();
-    gtk_box_pack_start(GTK_BOX(vbox), app.mainStack, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(bodyBox), app.mainStack, TRUE, TRUE, 0);
 
-    // Catalog page
+    // ---- Home page ----
+    GtkWidget* homeScroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(homeScroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    GtkWidget* homeContent = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+    gtk_container_set_border_width(GTK_CONTAINER(homeContent), 16);
+    gtk_container_add(GTK_CONTAINER(homeScroll), homeContent);
+
+    // Hero
+    GtkWidget* heroOverlay = gtk_overlay_new();
+    addClass(heroOverlay, "hero-frame");
+    gtk_widget_set_size_request(heroOverlay, -1, 240);
+    app.heroImage = gtk_image_new();
+    addClass(app.heroImage, "card-image");
+    gtk_widget_set_size_request(app.heroImage, 1000, 240);
+    gtk_widget_set_hexpand(app.heroImage, TRUE);
+    gtk_container_add(GTK_CONTAINER(heroOverlay), app.heroImage);
+    GtkWidget* heroTextBox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    addClass(heroTextBox, "hero-text-bg");
+    gtk_widget_set_size_request(heroTextBox, 580, -1);
+    gtk_widget_set_halign(heroTextBox, GTK_ALIGN_START);
+    gtk_widget_set_valign(heroTextBox, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_start(heroTextBox, 18);
+    gtk_widget_set_margin_top(heroTextBox, 18);
+    gtk_widget_set_margin_start(heroTextBox, 22);
+    gtk_widget_set_margin_top(heroTextBox, 34);
+    gtk_widget_set_margin_end(heroTextBox, 22);
+    app.heroTitleLabel = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(app.heroTitleLabel), 0.0f);
+    gtk_label_set_line_wrap(GTK_LABEL(app.heroTitleLabel), TRUE);
+    gtk_box_pack_start(GTK_BOX(heroTextBox), app.heroTitleLabel, FALSE, FALSE, 0);
+    app.heroMetaLabel = makeLabel("", "hero-meta");
+    gtk_box_pack_start(GTK_BOX(heroTextBox), app.heroMetaLabel, FALSE, FALSE, 0);
+    app.heroSubLabel = makeLabel("", "hero-sub");
+    gtk_box_pack_start(GTK_BOX(heroTextBox), app.heroSubLabel, FALSE, FALSE, 0);
+    GtkWidget* heroButtons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_set_margin_top(heroButtons, 10);
+    app.heroDownloadBtn = gtk_button_new_with_label("⬇ Baixar");
+    addClass(app.heroDownloadBtn, "btn-primary");
+    g_signal_connect_swapped(app.heroDownloadBtn, "clicked", G_CALLBACK(onHeroDownloadClicked), &app);
+    gtk_box_pack_start(GTK_BOX(heroButtons), app.heroDownloadBtn, FALSE, FALSE, 0);
+    app.heroWatchBtn = gtk_button_new_with_label("▶ Assistir");
+    addClass(app.heroWatchBtn, "btn-primary");
+    g_signal_connect_swapped(app.heroWatchBtn, "clicked", G_CALLBACK(onHeroWatchClicked), &app);
+    gtk_box_pack_start(GTK_BOX(heroButtons), app.heroWatchBtn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(heroTextBox), heroButtons, FALSE, FALSE, 0);
+    gtk_widget_set_valign(heroTextBox, GTK_ALIGN_CENTER);
+    gtk_overlay_add_overlay(GTK_OVERLAY(heroOverlay), heroTextBox);
+    app.heroPosterBtn = gtk_button_new_with_label("Ver Pôster");
+    addClass(app.heroPosterBtn, "btn-dark");
+    gtk_widget_set_halign(app.heroPosterBtn, GTK_ALIGN_END);
+    gtk_widget_set_valign(app.heroPosterBtn, GTK_ALIGN_END);
+    gtk_widget_set_margin_end(app.heroPosterBtn, 12);
+    gtk_widget_set_margin_bottom(app.heroPosterBtn, 12);
+    g_signal_connect_swapped(app.heroPosterBtn, "clicked", G_CALLBACK(onHeroPosterClicked), &app);
+    gtk_overlay_add_overlay(GTK_OVERLAY(heroOverlay), app.heroPosterBtn);
+    gtk_box_pack_start(GTK_BOX(homeContent), heroOverlay, FALSE, FALSE, 0);
+
+    // Abas pill + alternar lista/grade
+    GtkWidget* tabsRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget* pillBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    addClass(pillBox, "pill-container");
+    const char* tabLabels[] = {"Todos", "Filmes", "Séries", "Baixados"};
+    for (int i = 0; i < 4; ++i) {
+        GtkWidget* tabBtn = gtk_button_new_with_label(tabLabels[i]);
+        addClass(tabBtn, "pill-tab");
+        g_object_set_data(G_OBJECT(tabBtn), "tab-index", GINT_TO_POINTER(i));
+        g_signal_connect(tabBtn, "clicked", G_CALLBACK(onTabClicked), &app);
+        app.tabButtons[i] = tabBtn;
+        gtk_box_pack_start(GTK_BOX(pillBox), tabBtn, FALSE, FALSE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(tabsRow), pillBox, FALSE, FALSE, 0);
+    GtkWidget* tabsSpacer = gtk_label_new("");
+    gtk_widget_set_hexpand(tabsSpacer, TRUE);
+    gtk_box_pack_start(GTK_BOX(tabsRow), tabsSpacer, TRUE, TRUE, 0);
+    app.viewToggleBtn = gtk_button_new_with_label("Ver: Lista");
+    addClass(app.viewToggleBtn, "btn-dark");
+    g_signal_connect(app.viewToggleBtn, "clicked", G_CALLBACK(onViewToggle), &app);
+    gtk_box_pack_start(GTK_BOX(tabsRow), app.viewToggleBtn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(homeContent), tabsRow, FALSE, FALSE, 0);
+
+    // Seção: Meus Downloads (locais)
+    GtkWidget* downloadsSectionTitle = makeLabel("Meus Downloads", "section-title");
+    gtk_box_pack_start(GTK_BOX(homeContent), downloadsSectionTitle, FALSE, FALSE, 0);
+    app.localFlowBox = gtk_flow_box_new();
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(app.localFlowBox), GTK_SELECTION_NONE);
+    gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(app.localFlowBox), FALSE);
+    gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(app.localFlowBox), 1);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(app.localFlowBox), 6);
+    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(app.localFlowBox), 10);
+    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(app.localFlowBox), 10);
+    gtk_box_pack_start(GTK_BOX(homeContent), app.localFlowBox, FALSE, FALSE, 0);
+    app.downloadsEmptyLabel = makeLabel("Nenhum download local ainda.", "dim-label");
+    gtk_box_pack_start(GTK_BOX(homeContent), app.downloadsEmptyLabel, FALSE, FALSE, 0);
+
+    // Seção: catálogo
+    GtkWidget* catalogSectionTitle = makeLabel("Mais Procurados / Tendências", "section-title");
+    gtk_box_pack_start(GTK_BOX(homeContent), catalogSectionTitle, FALSE, FALSE, 0);
+
     app.viewStack = gtk_stack_new();
-    gtk_stack_add_named(GTK_STACK(app.mainStack), app.viewStack, "catalog");
+    gtk_box_pack_start(GTK_BOX(homeContent), app.viewStack, FALSE, FALSE, 0);
 
-    // List view
+    app.flowBox = gtk_flow_box_new();
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(app.flowBox), GTK_SELECTION_SINGLE);
+    gtk_flow_box_set_activate_on_single_click(GTK_FLOW_BOX(app.flowBox), FALSE);
+    gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(app.flowBox), FALSE);
+    gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(app.flowBox), 1);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(app.flowBox), 6);
+    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(app.flowBox), 14);
+    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(app.flowBox), 12);
+    g_signal_connect(app.flowBox, "selected-children-changed", G_CALLBACK(onFlowSelectionChanged), &app);
+    g_signal_connect(app.flowBox, "child-activated", G_CALLBACK(onFlowChildActivated), &app);
+    gtk_stack_add_named(GTK_STACK(app.viewStack), app.flowBox, "posters");
+
     app.listStore = gtk_list_store_new(4, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
     app.listView = gtk_tree_view_new_with_model(GTK_TREE_MODEL(app.listStore));
     g_object_unref(app.listStore);
@@ -1627,83 +3430,169 @@ int main(int argc, char** argv) {
     {
         const char* titles[] = {"Título", "Info", "Tipo"};
         for (int i = 0; i < 3; ++i) {
-            GtkCellRenderer* r = gtk_cell_renderer_text_new();
-            g_object_set(r, "ellipsize", PANGO_ELLIPSIZE_END, nullptr);
-            GtkTreeViewColumn* col = gtk_tree_view_column_new_with_attributes(
-                titles[i], r, "text", i, nullptr);
-            gtk_tree_view_column_set_resizable(col, TRUE);
+            GtkCellRenderer* renderer = gtk_cell_renderer_text_new();
+            g_object_set(renderer, "ellipsize", PANGO_ELLIPSIZE_END, nullptr);
+            GtkTreeViewColumn* column =
+                gtk_tree_view_column_new_with_attributes(titles[i], renderer, "text", i, nullptr);
+            gtk_tree_view_column_set_resizable(column, TRUE);
             if (i == 0) {
-                gtk_tree_view_column_set_expand(col, TRUE);
+                gtk_tree_view_column_set_expand(column, TRUE);
             } else {
-                gtk_tree_view_column_set_sizing(col, GTK_TREE_VIEW_COLUMN_FIXED);
-                gtk_tree_view_column_set_fixed_width(col, i == 1 ? 130 : 70);
+                gtk_tree_view_column_set_sizing(column, GTK_TREE_VIEW_COLUMN_FIXED);
+                gtk_tree_view_column_set_fixed_width(column, i == 1 ? 150 : 80);
             }
-            gtk_tree_view_append_column(GTK_TREE_VIEW(app.listView), col);
+            gtk_tree_view_append_column(GTK_TREE_VIEW(app.listView), column);
         }
     }
     g_signal_connect(gtk_tree_view_get_selection(GTK_TREE_VIEW(app.listView)), "changed",
                      G_CALLBACK(onListSelectionChanged), &app);
     g_signal_connect(app.listView, "row-activated", G_CALLBACK(onListRowActivated), &app);
-    GtkWidget* scroll1 = gtk_scrolled_window_new(nullptr, nullptr);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll1), GTK_POLICY_AUTOMATIC,
-                                   GTK_POLICY_AUTOMATIC);
-    gtk_container_add(GTK_CONTAINER(scroll1), app.listView);
-    gtk_stack_add_named(GTK_STACK(app.viewStack), scroll1, "list");
+    GtkWidget* listScroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_widget_set_size_request(listScroll, -1, 360);
+    gtk_container_add(GTK_CONTAINER(listScroll), app.listView);
+    gtk_stack_add_named(GTK_STACK(app.viewStack), listScroll, "list");
+    gtk_stack_set_visible_child_name(GTK_STACK(app.viewStack), "posters");
 
-    // Poster grid view
-    app.flowBox = gtk_flow_box_new();
-    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(app.flowBox), GTK_SELECTION_SINGLE);
-    gtk_flow_box_set_activate_on_single_click(GTK_FLOW_BOX(app.flowBox), TRUE);
-    gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(app.flowBox), TRUE);
-    gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(app.flowBox), 2);
-    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(app.flowBox), 8);
-    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(app.flowBox), 12);
-    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(app.flowBox), 10);
-    gtk_container_set_border_width(GTK_CONTAINER(app.flowBox), 8);
-    g_signal_connect(app.flowBox, "selected-children-changed", G_CALLBACK(onFlowSelectionChanged), &app);
-    g_signal_connect(app.flowBox, "child-activated", G_CALLBACK(onFlowChildActivated), &app);
-    GtkWidget* scroll2 = gtk_scrolled_window_new(nullptr, nullptr);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll2), GTK_POLICY_NEVER,
-                                   GTK_POLICY_AUTOMATIC);
-    gtk_container_add(GTK_CONTAINER(scroll2), app.flowBox);
-    gtk_stack_add_named(GTK_STACK(app.viewStack), scroll2, "posters");
-    gtk_stack_set_visible_child_name(GTK_STACK(app.viewStack), "list");
+    // Paginação
+    GtkWidget* paginationRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(paginationRow, GTK_ALIGN_CENTER);
+    app.prevBtn = gtk_button_new_with_label("‹ Anterior");
+    addClass(app.prevBtn, "btn-dark");
+    g_signal_connect_swapped(app.prevBtn, "clicked", G_CALLBACK(onPrevClicked), &app);
+    gtk_box_pack_start(GTK_BOX(paginationRow), app.prevBtn, FALSE, FALSE, 0);
+    app.pageLabel = makeLabel("Filmes", "dim-label");
+    gtk_box_pack_start(GTK_BOX(paginationRow), app.pageLabel, FALSE, FALSE, 4);
+    app.nextBtn = gtk_button_new_with_label("Próxima ›");
+    addClass(app.nextBtn, "btn-dark");
+    g_signal_connect_swapped(app.nextBtn, "clicked", G_CALLBACK(onNextClicked), &app);
+    gtk_box_pack_start(GTK_BOX(paginationRow), app.nextBtn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(homeContent), paginationRow, FALSE, FALSE, 0);
 
-    // Series page
-    GtkWidget* seriesPage = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_stack_add_named(GTK_STACK(app.mainStack), homeScroll, "home");
+
+    // ---- Downloads page ----
+    GtkWidget* downloadsScroll = gtk_scrolled_window_new(nullptr, nullptr);
+    GtkWidget* downloadsPage = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(downloadsPage), 18);
+    GtkWidget* downloadsTitle = makeLabel("Downloads", "section-title");
+    gtk_box_pack_start(GTK_BOX(downloadsPage), downloadsTitle, FALSE, FALSE, 0);
+    app.downloadsStatusLabel = makeLabel("Nenhum download ativo.", "card-title");
+    gtk_box_pack_start(GTK_BOX(downloadsPage), app.downloadsStatusLabel, FALSE, FALSE, 0);
+    app.downloadsProgress = gtk_progress_bar_new();
+    gtk_box_pack_start(GTK_BOX(downloadsPage), app.downloadsProgress, FALSE, FALSE, 0);
+    app.downloadsInfoLabel = makeLabel("", "dim-label");
+    gtk_label_set_line_wrap(GTK_LABEL(app.downloadsInfoLabel), TRUE);
+    gtk_box_pack_start(GTK_BOX(downloadsPage), app.downloadsInfoLabel, FALSE, FALSE, 0);
+    GtkWidget* historyTitle = makeLabel("Histórico recente", "section-title");
+    gtk_box_pack_start(GTK_BOX(downloadsPage), historyTitle, FALSE, FALSE, 0);
+    app.downloadsHistory = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(app.downloadsHistory), GTK_SELECTION_NONE);
+    gtk_box_pack_start(GTK_BOX(downloadsPage), app.downloadsHistory, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(downloadsScroll), downloadsPage);
+    gtk_stack_add_named(GTK_STACK(app.mainStack), downloadsScroll, "downloads");
+
+    // ---- Library page ----
+    GtkWidget* libraryPage = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(libraryPage), 18);
+    GtkWidget* libraryHeader = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget* libraryTitle = makeLabel("Library", "section-title");
+    gtk_box_pack_start(GTK_BOX(libraryHeader), libraryTitle, FALSE, FALSE, 0);
+    GtkWidget* librarySpacer = gtk_label_new("");
+    gtk_widget_set_hexpand(librarySpacer, TRUE);
+    gtk_box_pack_start(GTK_BOX(libraryHeader), librarySpacer, TRUE, TRUE, 0);
+    GtkWidget* libraryRefreshBtn = gtk_button_new_with_label("Atualizar");
+    addClass(libraryRefreshBtn, "btn-dark");
+    g_signal_connect_swapped(libraryRefreshBtn, "clicked", G_CALLBACK(onLibraryRefreshClicked), &app);
+    gtk_box_pack_end(GTK_BOX(libraryHeader), libraryRefreshBtn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(libraryPage), libraryHeader, FALSE, FALSE, 0);
+    app.libraryFolderLabel = makeLabel(app.settings.downloadFolder, "dim-label");
+    gtk_box_pack_start(GTK_BOX(libraryPage), app.libraryFolderLabel, FALSE, FALSE, 0);
+    GtkWidget* libraryHint = makeLabel("Arquivos .mp4 baixados e parciais .part encontrados na pasta configurada (títulos vêm do info.json quando disponível).", "dim-label");
+    gtk_label_set_line_wrap(GTK_LABEL(libraryHint), TRUE);
+    gtk_box_pack_start(GTK_BOX(libraryPage), libraryHint, FALSE, FALSE, 0);
+    app.libraryList = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(app.libraryList), GTK_SELECTION_NONE);
+    GtkWidget* libraryScroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_container_add(GTK_CONTAINER(libraryScroll), app.libraryList);
+    gtk_box_pack_start(GTK_BOX(libraryPage), libraryScroll, TRUE, TRUE, 0);
+    gtk_stack_add_named(GTK_STACK(app.mainStack), libraryPage, "library");
+
+    // ---- Settings page ----
+    GtkWidget* settingsScroll = gtk_scrolled_window_new(nullptr, nullptr);
+    GtkWidget* settingsPage = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(settingsPage), 18);
+    GtkWidget* settingsTitle = makeLabel("Settings", "section-title");
+    gtk_box_pack_start(GTK_BOX(settingsPage), settingsTitle, FALSE, FALSE, 0);
+    GtkWidget* settingsFolderLabel = makeLabel("Pasta de download", "card-title");
+    gtk_box_pack_start(GTK_BOX(settingsPage), settingsFolderLabel, FALSE, FALSE, 0);
+    GtkWidget* settingsFolderRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    app.settingsFolderEntry = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(app.settingsFolderEntry), app.settings.downloadFolder.c_str());
+    gtk_widget_set_hexpand(app.settingsFolderEntry, TRUE);
+    g_signal_connect_swapped(app.settingsFolderEntry, "activate", G_CALLBACK(onSettingsFolderActivate), &app);
+    gtk_box_pack_start(GTK_BOX(settingsFolderRow), app.settingsFolderEntry, TRUE, TRUE, 0);
+    GtkWidget* settingsSelectBtn = gtk_button_new_with_label("Selecionar...");
+    addClass(settingsSelectBtn, "btn-dark");
+    g_signal_connect_swapped(settingsSelectBtn, "clicked", G_CALLBACK(onSettingsSelectFolderClicked), &app);
+    gtk_box_pack_start(GTK_BOX(settingsFolderRow), settingsSelectBtn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(settingsPage), settingsFolderRow, FALSE, FALSE, 0);
+    app.settingsSubfoldersCheck = gtk_check_button_new_with_label("Criar subpastas automaticamente");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app.settingsSubfoldersCheck),
+                                 app.settings.createSubfolders ? TRUE : FALSE);
+    g_signal_connect_swapped(app.settingsSubfoldersCheck, "toggled", G_CALLBACK(onSettingsSubfoldersToggled), &app);
+    gtk_box_pack_start(GTK_BOX(settingsPage), app.settingsSubfoldersCheck, FALSE, FALSE, 0);
+    GtkWidget* settingsHint = makeLabel("Filme: <pasta>/<Título do filme>/<arquivo>.mp4 · Série: <pasta>/<Série>/Temporada N/<arquivo>.mp4. As configurações são salvas em ~/.config/saimotv-downloader/config.txt.", "dim-label");
+    gtk_label_set_line_wrap(GTK_LABEL(settingsHint), TRUE);
+    gtk_box_pack_start(GTK_BOX(settingsPage), settingsHint, FALSE, FALSE, 0);
+    app.settingsStatusLabel = makeLabel("", "dim-label");
+    gtk_box_pack_start(GTK_BOX(settingsPage), app.settingsStatusLabel, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(settingsScroll), settingsPage);
+    gtk_stack_add_named(GTK_STACK(app.mainStack), settingsScroll, "settings");
+
+    // ---- Series page ----
+    GtkWidget* seriesScroll = gtk_scrolled_window_new(nullptr, nullptr);
+    GtkWidget* seriesPage = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(seriesPage), 16);
     GtkWidget* seriesHead = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    gtk_box_pack_start(GTK_BOX(seriesPage), seriesHead, FALSE, FALSE, 0);
     GtkWidget* backBtn = gtk_button_new_with_label("‹ Voltar");
+    addClass(backBtn, "btn-dark");
     g_signal_connect_swapped(backBtn, "clicked", G_CALLBACK(onBackClicked), &app);
     gtk_box_pack_start(GTK_BOX(seriesHead), backBtn, FALSE, FALSE, 0);
     app.seriesTitleLabel = gtk_label_new("");
     gtk_label_set_ellipsize(GTK_LABEL(app.seriesTitleLabel), PANGO_ELLIPSIZE_END);
     gtk_label_set_xalign(GTK_LABEL(app.seriesTitleLabel), 0.0f);
+    gtk_widget_set_hexpand(app.seriesTitleLabel, TRUE);
     gtk_box_pack_start(GTK_BOX(seriesHead), app.seriesTitleLabel, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(seriesPage), seriesHead, FALSE, FALSE, 0);
 
     GtkWidget* seriesContent = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
     gtk_box_pack_start(GTK_BOX(seriesPage), seriesContent, TRUE, TRUE, 0);
     app.seriesPoster = gtk_image_new();
-    gtk_widget_set_size_request(app.seriesPoster, kPosterW, kPosterH);
+    gtk_widget_set_size_request(app.seriesPoster, 180, 270);
     gtk_widget_set_valign(app.seriesPoster, GTK_ALIGN_START);
     setImagePlaceholder(app.seriesPoster);
     gtk_box_pack_start(GTK_BOX(seriesContent), app.seriesPoster, FALSE, FALSE, 0);
 
     GtkWidget* seriesRight = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_box_pack_start(GTK_BOX(seriesContent), seriesRight, TRUE, TRUE, 0);
-    app.seriesMetaLabel = gtk_label_new("");
-    gtk_label_set_xalign(GTK_LABEL(app.seriesMetaLabel), 0.0f);
+    app.seriesMetaLabel = makeLabel("", "hero-sub");
     gtk_label_set_line_wrap(GTK_LABEL(app.seriesMetaLabel), TRUE);
-    gtk_style_context_add_class(gtk_widget_get_style_context(app.seriesMetaLabel), "dim-label");
     gtk_box_pack_start(GTK_BOX(seriesRight), app.seriesMetaLabel, FALSE, FALSE, 0);
+    app.seriesSynopsisLabel = makeLabel("", "dim-label");
+    gtk_label_set_line_wrap(GTK_LABEL(app.seriesSynopsisLabel), TRUE);
+    gtk_box_pack_start(GTK_BOX(seriesRight), app.seriesSynopsisLabel, FALSE, FALSE, 0);
 
     GtkWidget* seasonRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_box_pack_start(GTK_BOX(seriesRight), seasonRow, FALSE, FALSE, 0);
-    GtkWidget* seasonLabel = gtk_label_new("Temporada:");
+    GtkWidget* seasonLabel = makeLabel("Temporada:", "card-title");
     gtk_box_pack_start(GTK_BOX(seasonRow), seasonLabel, FALSE, FALSE, 0);
     app.seasonCombo = gtk_combo_box_text_new();
     g_signal_connect(app.seasonCombo, "changed", G_CALLBACK(onSeasonChanged), &app);
     gtk_box_pack_start(GTK_BOX(seasonRow), app.seasonCombo, FALSE, FALSE, 0);
+    app.downloadSeasonBtn = gtk_button_new_with_label("⬇ Baixar temporada");
+    addClass(app.downloadSeasonBtn, "btn-primary");
+    g_signal_connect_swapped(app.downloadSeasonBtn, "clicked", G_CALLBACK(onDownloadSeasonClicked), &app);
+    gtk_box_pack_start(GTK_BOX(seasonRow), app.downloadSeasonBtn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(seriesRight), seasonRow, FALSE, FALSE, 0);
 
     app.episodesList = gtk_list_box_new();
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(app.episodesList), GTK_SELECTION_NONE);
@@ -1712,34 +3601,83 @@ int main(int argc, char** argv) {
                                    GTK_POLICY_AUTOMATIC);
     gtk_container_add(GTK_CONTAINER(app.episodesScroll), app.episodesList);
     gtk_box_pack_start(GTK_BOX(seriesRight), app.episodesScroll, TRUE, TRUE, 0);
-    gtk_stack_add_named(GTK_STACK(app.mainStack), seriesPage, "series");
-    gtk_stack_set_visible_child_name(GTK_STACK(app.mainStack), "catalog");
+    gtk_container_add(GTK_CONTAINER(seriesScroll), seriesPage);
+    gtk_stack_add_named(GTK_STACK(app.mainStack), seriesScroll, "series");
 
-    // Bottom status + download info
-    GtkWidget* bottom = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-    gtk_box_pack_start(GTK_BOX(vbox), bottom, FALSE, FALSE, 0);
-    GtkWidget* statusRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_box_pack_start(GTK_BOX(bottom), statusRow, FALSE, FALSE, 0);
-    app.statusLabel = gtk_label_new("Pesquise ou liste títulos para começar.");
-    gtk_label_set_xalign(GTK_LABEL(app.statusLabel), 0.0f);
-    gtk_label_set_ellipsize(GTK_LABEL(app.statusLabel), PANGO_ELLIPSIZE_END);
-    gtk_box_pack_start(GTK_BOX(statusRow), app.statusLabel, TRUE, TRUE, 0);
-    app.progress = gtk_progress_bar_new();
-    gtk_widget_set_size_request(app.progress, 220, -1);
-    gtk_box_pack_end(GTK_BOX(statusRow), app.progress, FALSE, FALSE, 0);
-    app.infoLabel = gtk_label_new("");
-    gtk_label_set_xalign(GTK_LABEL(app.infoLabel), 0.0f);
+    showMainPage(&app, "home");
+    updateTabButtons(&app);
+    updateHero(&app);
+
+    // Info + status bar
+    app.infoLabel = makeLabel("", "info-text");
     gtk_label_set_line_wrap(GTK_LABEL(app.infoLabel), TRUE);
     gtk_label_set_selectable(GTK_LABEL(app.infoLabel), TRUE);
-    gtk_style_context_add_class(gtk_widget_get_style_context(app.infoLabel), "dim-label");
-    gtk_box_pack_start(GTK_BOX(bottom), app.infoLabel, FALSE, FALSE, 0);
+    gtk_widget_set_margin_start(app.infoLabel, 14);
+    gtk_widget_set_margin_end(app.infoLabel, 14);
     gtk_widget_set_no_show_all(app.infoLabel, TRUE);
-    gtk_widget_show(app.infoLabel);
+    gtk_box_pack_start(GTK_BOX(rootBox), app.infoLabel, FALSE, FALSE, 0);
+
+    GtkWidget* statusBar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    addClass(statusBar, "status-bar");
+    app.statusIcon = gtk_label_new("✓");
+    addClass(app.statusIcon, "status-ok");
+    gtk_box_pack_start(GTK_BOX(statusBar), app.statusIcon, FALSE, FALSE, 0);
+    app.statusLabel = makeLabel("Pronto", "status-text");
+    gtk_label_set_ellipsize(GTK_LABEL(app.statusLabel), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_hexpand(app.statusLabel, TRUE);
+    gtk_box_pack_start(GTK_BOX(statusBar), app.statusLabel, TRUE, TRUE, 0);
+    app.progress = gtk_progress_bar_new();
+    gtk_widget_set_size_request(app.progress, 200, -1);
+    gtk_box_pack_end(GTK_BOX(statusBar), app.progress, FALSE, FALSE, 0);
+    app.speedLabel = makeLabel("", "speed-text");
+    gtk_box_pack_end(GTK_BOX(statusBar), app.speedLabel, FALSE, FALSE, 8);
+    gtk_box_pack_start(GTK_BOX(rootBox), statusBar, FALSE, FALSE, 0);
+
+    // Popover de filtros
+    app.filterPopover = gtk_popover_new(app.filterBtn);
+    gtk_popover_set_position(GTK_POPOVER(app.filterPopover), GTK_POS_BOTTOM);
+    GtkWidget* filterBox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(filterBox), 14);
+    gtk_widget_set_size_request(filterBox, 320, -1);
+    GtkWidget* filterTitle = makeLabel("Filtros", "section-title");
+    gtk_box_pack_start(GTK_BOX(filterBox), filterTitle, FALSE, FALSE, 0);
+    GtkWidget* yearLabel = makeLabel("Ano (ex.: 2024 ou 2020-2024)", "dim-label");
+    gtk_box_pack_start(GTK_BOX(filterBox), yearLabel, FALSE, FALSE, 0);
+    app.filterYearEntry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app.filterYearEntry), "Ano ou faixa de anos");
+    gtk_box_pack_start(GTK_BOX(filterBox), app.filterYearEntry, FALSE, FALSE, 0);
+    GtkWidget* genreLabel = makeLabel("Gênero / Subgênero", "dim-label");
+    gtk_box_pack_start(GTK_BOX(filterBox), genreLabel, FALSE, FALSE, 0);
+    app.filterGenreCombo = gtk_combo_box_text_new();
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(app.filterGenreCombo), "", "Todos os gêneros");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(app.filterGenreCombo), 0);
+    gtk_box_pack_start(GTK_BOX(filterBox), app.filterGenreCombo, FALSE, FALSE, 0);
+    GtkWidget* actorLabel = makeLabel("Atores", "dim-label");
+    gtk_box_pack_start(GTK_BOX(filterBox), actorLabel, FALSE, FALSE, 0);
+    app.filterActorEntry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app.filterActorEntry), "Nome do ator ou atriz");
+    gtk_box_pack_start(GTK_BOX(filterBox), app.filterActorEntry, FALSE, FALSE, 0);
+    GtkWidget* actorHint = makeLabel("A busca por atores verifica o elenco das páginas dos primeiros 30 itens do conjunto atual.", "dim-label");
+    gtk_label_set_line_wrap(GTK_LABEL(actorHint), TRUE);
+    gtk_box_pack_start(GTK_BOX(filterBox), actorHint, FALSE, FALSE, 0);
+    GtkWidget* filterApplyBtn = gtk_button_new_with_label("Aplicar filtros");
+    addClass(filterApplyBtn, "btn-primary");
+    g_signal_connect_swapped(filterApplyBtn, "clicked", G_CALLBACK(onFilterApplyClicked), &app);
+    gtk_box_pack_start(GTK_BOX(filterBox), filterApplyBtn, FALSE, FALSE, 0);
+    GtkWidget* filterClearBtn = gtk_button_new_with_label("Limpar filtros");
+    addClass(filterClearBtn, "btn-dark");
+    g_signal_connect_swapped(filterClearBtn, "clicked", G_CALLBACK(onFilterClearClicked), &app);
+    gtk_box_pack_start(GTK_BOX(filterBox), filterClearBtn, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(app.filterPopover), filterBox);
+    gtk_widget_show_all(app.filterPopover);
+
+    refreshLibrary(&app);
 
     g_timeout_add(120, onTimer, &app);
 
     gtk_widget_show_all(app.window);
-    onListClicked(&app);
+    gtk_widget_set_visible(app.infoLabel, FALSE);
+    refreshListing(&app);
     gtk_main();
     curl_global_cleanup();
     return 0;

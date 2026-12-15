@@ -1,14 +1,26 @@
 # Saimo TV Downloader
 
-Programa em C++ com interface GTK3 leve para pesquisar, listar e baixar filmes e séries do [Saimo TV](https://saimotv.com/).
+Programa em C++ com interface GTK3 escura (estilo Netflix: sidebar, hero, abas e cards) para pesquisar, listar, baixar e **assistir online** filmes e séries do [Saimo TV](https://saimotv.com/).
 
 ## Recursos
 
-- **Pesquisar**: busca por título em filmes e séries (catálogo via sitemaps do site) e ordena por relevância.
-- **Listar**: navega pelas páginas de Filmes e Séries do site (Anterior/Próxima).
-- **Séries**: ao selecionar uma série, lista todos os episódios por temporada.
-- **Baixar**: salva o MP4 escolhido em `~/Downloads` (ou no local escolhido), salvando também o pôster na mesma pasta quando disponível. Mostra progresso, tamanho baixado, velocidade e tempo restante. Se a primeira fonte do site estiver fora do ar, tenta automaticamente as próximas fontes da página.
-- **Retomar download**: se o download cair ou a conexão falhar, o arquivo parcial (`.part`) é mantido e o download continua de onde parou ao clicar em **Baixar** novamente (ou automaticamente entre fontes/tentativas).
+- **Home**: hero com o item selecionado (backdrop recortado do pôster), abas **Todos / Filmes / Séries / Baixados**, seção **Meus Downloads** (arquivos locais) e grade de cards landscape com selo de tipo (Filme/Série), estado e barra de progresso durante o download. Paginação Anterior/Próxima e alternância grade/lista.
+- **Pesquisar**: busca por título em filmes e séries (catálogo via sitemaps do site), ordenada por relevância.
+- **Filtros** (botão **Filtros** no topo): combináveis com a busca textual.
+  - **Ano**: ano exato (`2024`) ou faixa (`2020-2024`), filtrando pela meta dos itens já carregados.
+  - **Gênero/Subgênero**: combo alimentado pelas páginas de gênero do próprio site (`/filmes/genero/<slug>` e `/series/genero/<slug>`); ao selecionar, carrega a listagem daquela página respeitando a aba Filmes/Séries/Todos.
+  - **Atores**: verifica o **Elenco** das páginas de detalhe dos itens do conjunto atual. **Limite: apenas os primeiros 30 itens são verificados** (a barra de status mostra o progresso e o total verificado ao final).
+  - **Limpar filtros** recarrega o catálogo/busca atual sem filtros.
+- **Séries**: ao selecionar uma série, lista temporadas e episódios com **Baixar** e **Assistir** por episódio, além de **Baixar temporada**.
+- **Baixar temporada**: baixa todos os episódios da temporada selecionada em sequência, reusando a retomada (`.part`) por episódio. O progresso agregado aparece como "Episódio X/Y ..."; se um episódio falhar, os seguintes continuam e as falhas são listadas ao final. O pôster é salvo uma única vez.
+- **Baixar**: salva o MP4 na pasta configurada (sem diálogo de "salvar como"), com pôster na mesma pasta quando disponível. Mostra progresso, tamanho, velocidade e tempo restante. Se a primeira fonte estiver fora do ar, tenta automaticamente as próximas fontes da página. Se o download cair, o parcial (`.part`) é mantido e continua de onde parou ao clicar em **Baixar** de novo.
+- **Assistir (streaming)**: resolve as fontes MP4 da página (mesma extração/fallback do download) e abre o player externo encontrado no `PATH`, nesta ordem: `mpv`, `vlc`, `totem`, `gst-play-1.0` — sem baixar o arquivo para disco e sem bloquear a interface. No Windows, usa a abertura padrão do sistema. Se nenhum player estiver disponível, a barra de status avisa.
+- **Downloads** (sidebar): download ativo com progresso/informações e histórico recente do que terminou.
+- **Library** (sidebar): escaneia a pasta configurada por `.mp4`/`.part` (recursivo); usa o título do `info.json` quando existe e permite **Assistir** o arquivo local no player externo.
+- **Settings** (sidebar):
+  - **Pasta de download** configurável (campo + botão Selecionar...), persistida em `~/.config/saimotv-downloader/config.txt` (`download_folder=...`, `create_subfolders=0/1`; no Windows em `%APPDATA%\saimotv-downloader\config.txt`). Sem configuração, o padrão é `~/Downloads`.
+  - **Criar subpastas automaticamente**: Filme → `<pasta>/<Título do filme>/<arquivo>.mp4`; Série → `<pasta>/<Série>/Temporada N/<arquivo>.mp4`.
+- **Metadados `info.json`**: ao concluir um download (filme ou episódio), grava `info.json` com `tipo`, `titulo`, `meta` crua, `ano` (quando extraível), `generos`, `elenco`, `direcao`, `sinopse`, `url`, `poster_url` e, para séries, `temporadas` com episódios (`numero`, `versao`, `url`). Fica na pasta do filme (ou na pasta padrão, com subpastas desligadas) e na pasta raiz da série. O pôster continua sendo salvo ao lado do vídeo, respeitando as subpastas.
 
 ## Instalar (um comando)
 
@@ -32,6 +44,8 @@ O instalador baixa o release mais recente e instala em `~/.local/bin/saimotv-dow
 sudo apt install build-essential cmake pkg-config libgtk-3-dev libcurl4-openssl-dev
 ```
 
+Para **Assistir**, é preciso um player no `PATH` (`mpv`, `vlc`, `totem` ou `gst-play-1.0`). O GStreamer **não** é dependência de compilação do programa.
+
 ## Compilar
 
 ```bash
@@ -47,11 +61,16 @@ cmake --build build -j
 
 ## Uso
 
-1. Digite um título e pressione **Pesquisar**, ou escolha **Filmes/Séries** e clique em **Listar**.
-2. Selecione um filme ou uma série. Para séries, escolha um episódio na lista de baixo.
-3. Clique em **Baixar selecionado** (ou dê duplo clique no episódio), escolha onde salvar e acompanhe o progresso.
+1. Use as abas **Todos/Filmes/Séries** ou digite um título e pressione **Pesquisar** (Enter). Ajuste ano/gênero/atores em **Filtros** se quiser.
+2. Clique em um card para ver o item em destaque no hero. **Baixar** baixa filme (ou abre a série); **Assistir** abre o streaming no player externo; **Ver Pôster** mostra o pôster maior.
+3. Numa série, escolha a temporada no combo: **Baixar**/**Assistir** por episódio ou **Baixar temporada** para a temporada inteira.
+4. Em **Settings**, defina a pasta padrão e se quer subpastas automáticas. Acompanhe em **Downloads** e reaproveite o conteúdo em **Library**.
 
-## Observações
+## Observações e limites honestos
 
 - O site não expõe busca oficial; a pesquisa é feita sobre os catálogos de URLs do próprio site (os nomes exibidos na busca vêm do endereço, sem acentos).
+- O site não fornece nota editorial nos cards e não tem seções de "tendências": o hero mostra o item selecionado (ou o primeiro resultado) e as seções refletem o catálogo carregado e os downloads locais. Quando a própria página de detalhe expõe nota na meta (ex.: `★ 8.7`), ela é exibida como veio do site — nenhuma nota é inventada.
+- O pôster do site é retrato (`w342`); nos cards e no hero ele é recortado ao centro para landscape.
+- Filtro por atores verifica no máximo os **primeiros 30** itens do conjunto atual (páginas de detalhe uma a uma); itens além disso não são verificados.
 - O download baixa a primeira fonte MP4 que responder; alguns títulos antigos podem ter todas as fontes expiradas no site.
+- **Assistir** depende de um player externo instalado e de o site/CDN permitir o acesso direto à fonte MP4; sem player, nada é baixado para disco.
