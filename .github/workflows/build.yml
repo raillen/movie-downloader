@@ -44,7 +44,7 @@ jobs:
       - run: |
           mkdir -p dist/lib dist/share dist/etc
           cp build/saimotv-downloader.exe dist/
-          ldd build/saimotv-downloader.exe | grep -o '/mingw64/[^ ]*' | sort -u | while read -r f; do cp "$f" dist/; done
+          { ldd build/saimotv-downloader.exe; for dll in /mingw64/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll; do ldd "$dll"; done; } | grep -o '/mingw64/[^ ]*\.dll' | sort -u | while read -r f; do cp "$f" dist/; done
           cp -r /mingw64/share/glib-2.0 dist/share/
           cp -r /mingw64/share/icons dist/share/
           cp -r /mingw64/share/themes dist/share/ 2>/dev/null || true
