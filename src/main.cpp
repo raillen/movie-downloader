@@ -15,6 +15,7 @@
 #include <thread>
 #ifdef _WIN32
 #include <io.h>
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
@@ -301,6 +302,27 @@ std::string stripExtension(const std::string& name) {
 
 // ---------- HTTP ----------
 
+// No Windows o bundle de CAs vai junto do executável (etc/ssl/certs/ca-bundle.crt).
+const std::string& caBundlePath() {
+    static const std::string path = []() -> std::string {
+#ifdef _WIN32
+        char exe[MAX_PATH];
+        DWORD n = GetModuleFileNameA(nullptr, exe, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            std::string full(exe, n);
+            size_t slash = full.find_last_of("\\/");
+            if (slash != std::string::npos) {
+                std::string candidate = full.substr(0, slash) + "\\etc\\ssl\\certs\\ca-bundle.crt";
+                struct stat st;
+                if (stat(candidate.c_str(), &st) == 0) return candidate;
+            }
+        }
+#endif
+        return "";
+    }();
+    return path;
+}
+
 size_t writeStringCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* out = static_cast<std::string*>(userdata);
     out->append(ptr, size * nmemb);
@@ -324,6 +346,7 @@ bool httpGet(const std::string& url, std::string& out, std::string& err) {
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 40L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    if (!caBundlePath().empty()) curl_easy_setopt(curl, CURLOPT_CAINFO, caBundlePath().c_str());
     CURLcode rc = curl_easy_perform(curl);
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
@@ -455,6 +478,7 @@ bool tryDownloadOnce(const std::string& url, const std::string& path, long long 
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, downloadProgressCb);
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &ctx);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    if (!caBundlePath().empty()) curl_easy_setopt(curl, CURLOPT_CAINFO, caBundlePath().c_str());
     CURLcode rc = curl_easy_perform(curl);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
     curl_easy_cleanup(curl);
