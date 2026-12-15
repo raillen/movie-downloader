@@ -39,6 +39,7 @@ jobs:
             mingw-w64-x86_64-pkgconf
             mingw-w64-x86_64-gtk3
             mingw-w64-x86_64-curl
+            zip
       - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
       - run: |
           mkdir -p dist/lib dist/share dist/etc
@@ -50,7 +51,9 @@ jobs:
           cp -r /mingw64/etc/gtk-3.0 dist/etc/ 2>/dev/null || true
           mkdir -p dist/lib/gdk-pixbuf-2.0/2.10.0
           cp -r /mingw64/lib/gdk-pixbuf-2.0/2.10.0/loaders dist/lib/gdk-pixbuf-2.0/2.10.0/
-          (cd dist && find . -name '*.dll' | sort -u > /dev/null)
+          cp /mingw64/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache dist/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache
+          sed -i 's|/mingw64/||g' dist/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache
+          cp -r /mingw64/share/mime dist/share/ 2>/dev/null || true
           cat > dist/run-saimotv-downloader.bat <<'BAT'
           @echo off
           setlocal
@@ -59,6 +62,8 @@ jobs:
           set "GTK_DATA_PREFIX=%DIR%"
           set "GTK_EXE_PREFIX=%DIR%"
           set "XDG_DATA_DIRS=%DIR%share"
+          set "GDK_PIXBUF_MODULE_FILE=%DIR%lib\gdk-pixbuf-2.0\2.10.0\loaders.cache"
+          set "GSETTINGS_SCHEMA_DIR=%DIR%share\glib-2.0\schemas"
           start "" "%DIR%saimotv-downloader.exe" %*
           BAT
           zip -r saimotv-downloader-windows-x86_64.zip dist
