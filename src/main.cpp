@@ -2883,6 +2883,9 @@ void populateGrid(App* a) {
         const Item& it = a->items[static_cast<size_t>(i)];
         GtkWidget* card = makePosterCard(a, it, i);
         gtk_flow_box_insert(GTK_FLOW_BOX(a->flowBox), card, -1);
+        // Os handlers leem o índice do GtkFlowBoxChild (invólucro), não do box interno.
+        GtkFlowBoxChild* child = gtk_flow_box_get_child_at_index(GTK_FLOW_BOX(a->flowBox), i);
+        if (child) g_object_set_data(G_OBJECT(child), "item-index", GINT_TO_POINTER(i));
         GtkWidget* img = GTK_WIDGET(g_object_get_data(G_OBJECT(card), "poster-image"));
         requestItemImage(img, it.poster, it.url, kImageCardPoster);
     }
