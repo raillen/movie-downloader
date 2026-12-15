@@ -32,8 +32,8 @@ const char* kBase = "https://saimotv.com";
 const char* kUserAgent =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/120.0 Safari/537.36";
-const int kCardImageW = 300;
-const int kCardImageH = 169;
+const int kCardImageW = 200;
+const int kCardImageH = 300;
 const int kActorCheckLimit = 30;
 
 // ---------- small text helpers ----------
@@ -1451,7 +1451,7 @@ std::vector<GenreOption> fetchGenreOptions() {
 // ---------- image loader ----------
 
 enum ImageMode { kImagePortraitThumb = 0, kImageCardLandscape = 1, kImageHeroBackdrop = 2,
-                 kImagePosterLarge = 3, kImagePortraitBig = 4 };
+                 kImagePosterLarge = 3, kImagePortraitBig = 4, kImageCardPoster = 5 };
 
 struct App;
 
@@ -1460,9 +1460,11 @@ GdkPixbuf* makePixbufForMode(const GdkPixbuf* src, int mode) {
     int srcW = gdk_pixbuf_get_width(src);
     int srcH = gdk_pixbuf_get_height(src);
     if (srcW <= 0 || srcH <= 0) return nullptr;
-    if (mode == kImageCardLandscape || mode == kImageHeroBackdrop) {
-        int targetW = mode == kImageCardLandscape ? kCardImageW : 1000;
-        int targetH = mode == kImageCardLandscape ? kCardImageH : 300;
+    if (mode == kImageCardLandscape || mode == kImageCardPoster || mode == kImageHeroBackdrop) {
+        int targetW = mode == kImageCardLandscape ? 300
+                      : (mode == kImageCardPoster ? kCardImageW : 1000);
+        int targetH = mode == kImageCardLandscape ? 169
+                      : (mode == kImageCardPoster ? kCardImageH : 300);
         double targetAspect = static_cast<double>(targetW) / static_cast<double>(targetH);
         double srcAspect = static_cast<double>(srcW) / static_cast<double>(srcH);
         int cropW = srcW, cropH = srcH, cropX = 0, cropY = 0;
@@ -2148,7 +2150,7 @@ GtkWidget* makeCardDownloadButton(int index) {
     return btn;
 }
 
-GtkWidget* makeLandscapeCard(App* a, const Item& it, int index) {
+GtkWidget* makePosterCard(App* a, const Item& it, int index) {
     GtkWidget* card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_set_size_request(card, kCardImageW + 10, -1);
     addClass(card, "poster-card-box");
@@ -2181,7 +2183,7 @@ GtkWidget* makeLandscapeCard(App* a, const Item& it, int index) {
 
     GtkWidget* title = gtk_label_new(it.title.c_str());
     addClass(title, "card-title");
-    gtk_label_set_max_width_chars(GTK_LABEL(title), 30);
+    gtk_label_set_max_width_chars(GTK_LABEL(title), 22);
     gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
     gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
     gtk_box_pack_start(GTK_BOX(card), title, FALSE, FALSE, 0);
@@ -2189,7 +2191,7 @@ GtkWidget* makeLandscapeCard(App* a, const Item& it, int index) {
     std::string subtitle = it.meta.empty() ? it.type : (it.meta + " · " + it.type);
     GtkWidget* subtitleLabel = gtk_label_new(subtitle.c_str());
     addClass(subtitleLabel, "card-subtitle");
-    gtk_label_set_max_width_chars(GTK_LABEL(subtitleLabel), 30);
+    gtk_label_set_max_width_chars(GTK_LABEL(subtitleLabel), 22);
     gtk_label_set_ellipsize(GTK_LABEL(subtitleLabel), PANGO_ELLIPSIZE_END);
     gtk_label_set_xalign(GTK_LABEL(subtitleLabel), 0.0f);
     gtk_box_pack_start(GTK_BOX(card), subtitleLabel, FALSE, FALSE, 0);
@@ -2204,10 +2206,10 @@ void populateGrid(App* a) {
     a->cardProgressByUrl.clear();
     for (int i = 0; i < static_cast<int>(a->items.size()); ++i) {
         const Item& it = a->items[static_cast<size_t>(i)];
-        GtkWidget* card = makeLandscapeCard(a, it, i);
+        GtkWidget* card = makePosterCard(a, it, i);
         gtk_flow_box_insert(GTK_FLOW_BOX(a->flowBox), card, -1);
         GtkWidget* img = GTK_WIDGET(g_object_get_data(G_OBJECT(card), "poster-image"));
-        requestItemImage(img, it.poster, it.url, kImageCardLandscape);
+        requestItemImage(img, it.poster, it.url, kImageCardPoster);
     }
     gtk_widget_show_all(a->flowBox);
     if (!a->items.empty()) {
@@ -2226,7 +2228,7 @@ GtkWidget* makeLocalCard(App* a, const LocalEntry& entry) {
     gtk_widget_set_size_request(image, kCardImageW, kCardImageH);
     gtk_container_add(GTK_CONTAINER(overlay), image);
     std::string posterPath = localPosterForFile(entry.path);
-    if (!posterPath.empty()) setLocalImage(image, posterPath, kImageCardLandscape);
+    if (!posterPath.empty()) setLocalImage(image, posterPath, kImageCardPoster);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), makeTypeBadge(entry.isPart ? "Parcial" : "Baixado"));
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), makeStateBadge(!entry.isPart));
     if (!entry.isPart) {
@@ -2244,7 +2246,7 @@ GtkWidget* makeLocalCard(App* a, const LocalEntry& entry) {
     gtk_box_pack_start(GTK_BOX(card), overlay, FALSE, FALSE, 0);
     GtkWidget* title = gtk_label_new(entry.title.c_str());
     addClass(title, "card-title");
-    gtk_label_set_max_width_chars(GTK_LABEL(title), 30);
+    gtk_label_set_max_width_chars(GTK_LABEL(title), 22);
     gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
     gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
     gtk_box_pack_start(GTK_BOX(card), title, FALSE, FALSE, 0);
@@ -3397,7 +3399,7 @@ int main(int argc, char** argv) {
     gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(app.localFlowBox), GTK_SELECTION_NONE);
     gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(app.localFlowBox), FALSE);
     gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(app.localFlowBox), 1);
-    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(app.localFlowBox), 6);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(app.localFlowBox), 4);
     gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(app.localFlowBox), 10);
     gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(app.localFlowBox), 10);
     gtk_box_pack_start(GTK_BOX(homeContent), app.localFlowBox, FALSE, FALSE, 0);
@@ -3416,7 +3418,7 @@ int main(int argc, char** argv) {
     gtk_flow_box_set_activate_on_single_click(GTK_FLOW_BOX(app.flowBox), FALSE);
     gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(app.flowBox), FALSE);
     gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(app.flowBox), 1);
-    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(app.flowBox), 6);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(app.flowBox), 4);
     gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(app.flowBox), 14);
     gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(app.flowBox), 12);
     g_signal_connect(app.flowBox, "selected-children-changed", G_CALLBACK(onFlowSelectionChanged), &app);
