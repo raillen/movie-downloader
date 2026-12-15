@@ -346,6 +346,7 @@ std::string configFilePath() {
 struct Settings {
     std::string downloadFolder;
     bool createSubfolders = false;
+    std::string accentColor = "#E50914";
 };
 
 bool readWholeFile(const std::string& path, std::string& out) {
@@ -384,6 +385,10 @@ Settings loadSettings() {
             settings.downloadFolder = value;
         else if (key == "create_subfolders")
             settings.createSubfolders = value == "1" || toLower(value) == "true";
+        else if (key == "accent_color" && value.size() == 7 && value[0] == '#' &&
+                 std::all_of(value.begin() + 1, value.end(),
+                             [](char c) { return std::isxdigit(static_cast<unsigned char>(c)); }))
+            settings.accentColor = value;
     }
     return settings;
 }
@@ -392,7 +397,8 @@ bool saveSettings(const Settings& settings) {
     std::string path = configFilePath();
     makeDirs(dirName(path));
     std::string content = "download_folder=" + settings.downloadFolder + "\n" +
-                          std::string("create_subfolders=") + (settings.createSubfolders ? "1\n" : "0\n");
+                          std::string("create_subfolders=") + (settings.createSubfolders ? "1\n" : "0\n") +
+                          "accent_color=" + settings.accentColor + "\n";
     return writeWholeFile(path, content);
 }
 
@@ -1369,9 +1375,122 @@ bool titleMatchesQuery(const std::string& title, const std::string& query) {
     return true;
 }
 
+std::string urlEncodeQuery(const std::string& s) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out += static_cast<char>(c);
+        } else {
+            out += '%';
+            out += hex[(c >> 4) & 0xF];
+            out += hex[c & 0xF];
+        }
+    }
+    return out;
+}
+
+void appendUtf8(std::string& out, unsigned int codePoint) {
+    if (codePoint < 0x80) {
+        out += static_cast<char>(codePoint);
+    } else if (codePoint < 0x800) {
+        out += static_cast<char>(0xC0 | (codePoint >> 6));
+        out += static_cast<char>(0x80 | (codePoint & 0x3F));
+    } else {
+        out += static_cast<char>(0xE0 | (codePoint >> 12));
+        out += static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (codePoint & 0x3F));
+    }
+}
+
+// Lê a string JSON que começa em json[quotePos]=='"' (com escapes) até a aspa final.
+std::string parseJsonStringValue(const std::string& json, size_t quotePos) {
+    std::string out;
+    size_t i = quotePos + 1;
+    while (i < json.size()) {
+        char c = json[i];
+        if (c == '"') break;
+        if (c == '\\' && i + 1 < json.size()) {
+            char e = json[i + 1];
+            if (e == 'u' && i + 5 < json.size()) {
+                unsigned int cp = static_cast<unsigned int>(
+                    std::strtol(json.substr(i + 2, 4).c_str(), nullptr, 16));
+                i += 6;
+                if (cp >= 0xD800 && cp <= 0xDBFF && i + 5 < json.size() &&
+                    json[i] == '\\' && json[i + 1] == 'u') {
+                    unsigned int low = static_cast<unsigned int>(
+                        std::strtol(json.substr(i + 2, 4).c_str(), nullptr, 16));
+                    if (low >= 0xDC00 && low <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                        i += 6;
+                    }
+                }
+                if (cp >= 0x10000) {
+                    out += static_cast<char>(0xF0 | (cp >> 18));
+                    out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+                    out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                    out += static_cast<char>(0x80 | (cp & 0x3F));
+                } else {
+                    appendUtf8(out, cp);
+                }
+                continue;
+            }
+            switch (e) {
+                case 'n': out += '\n'; break;
+                case 't': out += '\t'; break;
+                case 'r': out += '\r'; break;
+                case 'b': out += '\b'; break;
+                case 'f': out += '\f'; break;
+                default: out += e; break;
+            }
+            i += 2;
+            continue;
+        }
+        out += c;
+        ++i;
+    }
+    return out;
+}
+
+// TVmaze (api.tvmaze.com): gratuita e sem cadastro. Retorna os nomes das séries
+// em que o ator/atriz atuou (via /people/{id}/castcredits?embed=show).
+std::vector<std::string> fetchTvMazeShowNamesForActor(const std::string& actorName, Task& task) {
+    std::vector<std::string> names;
+    {
+        std::lock_guard<std::mutex> lock(task.m);
+        task.status = "Consultando elenco de séries no TVmaze...";
+    }
+    std::string peopleJson, err;
+    std::string peopleUrl = "https://api.tvmaze.com/search/people?q=" + urlEncodeQuery(actorName);
+    if (!httpGet(peopleUrl, peopleJson, err)) return names;
+    size_t personPos = peopleJson.find("\"person\"");
+    if (personPos == std::string::npos) return names;
+    size_t idPos = peopleJson.find("\"id\":", personPos);
+    if (idPos == std::string::npos) return names;
+    long personId = std::strtol(peopleJson.c_str() + idPos + 5, nullptr, 10);
+    if (personId <= 0) return names;
+    std::string creditsJson;
+    std::string creditsUrl = "https://api.tvmaze.com/people/" + std::to_string(personId) +
+                             "/castcredits?embed=show";
+    if (!httpGet(creditsUrl, creditsJson, err)) return names;
+    size_t pos = 0;
+    while (true) {
+        size_t showPos = creditsJson.find("\"show\":{\"href\"", pos);
+        if (showPos == std::string::npos) break;
+        size_t namePos = creditsJson.find("\"name\":\"", showPos);
+        if (namePos == std::string::npos) break;
+        std::string name = parseJsonStringValue(creditsJson, namePos + 7);
+        pos = namePos + 8;
+        if (!name.empty() && std::find(names.begin(), names.end(), name) == names.end())
+            names.push_back(name);
+    }
+    return names;
+}
+
 ListResult applyFilters(Task& task, const std::vector<Item>& baseItems, int tabKind,
                         const std::string& searchQuery, const std::string& yearFilter,
-                        const std::string& genreSlug, const std::string& actorFilter) {
+                        const std::string& genreSlug, const std::string& actorFilter,
+                        const std::string& subgenreFilter, const std::string& directorFilter) {
     ListResult res;
     res.ok = true;
     std::vector<Item> items = baseItems;
@@ -1396,30 +1515,64 @@ ListResult applyFilters(Task& task, const std::vector<Item>& baseItems, int tabK
         }
         items = filtered;
     }
-    if (!trim(actorFilter).empty()) {
-        std::string wanted = normalizeForSearch(actorFilter);
-        std::vector<Item> filtered;
-        int limit = static_cast<int>(items.size()) < kActorCheckLimit
-                        ? static_cast<int>(items.size())
-                        : kActorCheckLimit;
-        for (int i = 0; i < limit; ++i) {
-            const Item& it = items[static_cast<size_t>(i)];
-            {
-                std::lock_guard<std::mutex> lock(task.m);
-                task.status = "Verificando elenco... " + std::to_string(i + 1) + "/" +
-                              std::to_string(limit) + " · " + it.title;
+    if (!trim(actorFilter).empty() || !trim(subgenreFilter).empty() ||
+        !trim(directorFilter).empty()) {
+        std::string wantedActor = normalizeForSearch(actorFilter);
+        std::string wantedSubgenre = normalizeForSearch(subgenreFilter);
+        std::string wantedDirector = normalizeForSearch(directorFilter);
+        bool needActor = !wantedActor.empty();
+        std::vector<std::string> tvMazeShows;
+        if (needActor) tvMazeShows = fetchTvMazeShowNamesForActor(actorFilter, task);
+        auto matchesTvMaze = [&](const Item& item) {
+            for (const std::string& showName : tvMazeShows) {
+                if (titleMatchesQuery(item.title, showName)) return true;
             }
-            std::string html, err;
-            if (!httpGet(it.url, html, err)) continue;
-            DetailMetadata metadata = parseDetailMetadata(html, it.title);
-            if (!metadata.castText.empty() &&
-                normalizeForSearch(metadata.castText).find(wanted) != std::string::npos)
-                filtered.push_back(it);
+            return false;
+        };
+        std::vector<Item> filtered;
+        int fetched = 0;
+        for (const Item& it : items) {
+            bool tvMatch = needActor && it.type == "Série" && matchesTvMaze(it);
+            bool actorOk = !needActor || tvMatch;
+            bool subgenreOk = trim(subgenreFilter).empty();
+            bool directorOk = trim(directorFilter).empty();
+            bool needFetch = !actorOk || !subgenreOk || !directorOk;
+            if (needFetch) {
+                // Itens além do limite não são verificados (documentado no README).
+                if (fetched >= kActorCheckLimit) continue;
+                ++fetched;
+                {
+                    std::lock_guard<std::mutex> lock(task.m);
+                    task.status = "Verificando detalhes... " + std::to_string(fetched) + "/" +
+                                  std::to_string(kActorCheckLimit) + " · " + it.title;
+                }
+                std::string html, err;
+                if (!httpGet(it.url, html, err)) continue;
+                DetailMetadata metadata = parseDetailMetadata(html, it.title);
+                if (!actorOk) {
+                    actorOk = !metadata.castText.empty() &&
+                              normalizeForSearch(metadata.castText).find(wantedActor) !=
+                                  std::string::npos;
+                }
+                if (!subgenreOk) {
+                    for (const std::string& genre : metadata.genres) {
+                        if (normalizeForSearch(genre).find(wantedSubgenre) != std::string::npos) {
+                            subgenreOk = true;
+                            break;
+                        }
+                    }
+                }
+                if (!directorOk) {
+                    directorOk = normalizeForSearch(metadata.directorText).find(wantedDirector) !=
+                                 std::string::npos;
+                }
+            }
+            if (actorOk && subgenreOk && directorOk) filtered.push_back(it);
         }
-        // Itens além do limite não são verificados (documentado no README).
         res.message = std::to_string(filtered.size()) +
-                      " resultado(s) após verificar o elenco dos primeiros " + std::to_string(limit) +
-                      " itens.";
+                      " resultado(s) com os filtros de detalhe (séries por ator via TVmaze; "
+                      "demais casos pelo site, primeiros " +
+                      std::to_string(kActorCheckLimit) + " itens verificados).";
         items = filtered;
     }
     res.items = items;
@@ -1658,6 +1811,8 @@ struct App {
     GtkWidget* filterYearEntry = nullptr;
     GtkWidget* filterGenreCombo = nullptr;
     GtkWidget* filterActorEntry = nullptr;
+    GtkWidget* filterSubgenreEntry = nullptr;
+    GtkWidget* filterDirectorEntry = nullptr;
 
     GtkWidget* listView = nullptr;
     GtkWidget* flowBox = nullptr;
@@ -1708,7 +1863,9 @@ struct App {
 
     GtkWidget* settingsFolderEntry = nullptr;
     GtkWidget* settingsSubfoldersCheck = nullptr;
+    GtkWidget* settingsAccentButton = nullptr;
     GtkWidget* settingsStatusLabel = nullptr;
+    GtkCssProvider* cssProvider = nullptr;
 
     GtkWidget* downloadsEmptyLabel = nullptr;
 
@@ -2924,7 +3081,10 @@ void onFilterApplyClicked(App* a) {
     std::string yearFilter = gtk_entry_get_text(GTK_ENTRY(a->filterYearEntry));
     std::string genreSlug = activeGenreSlugFromCombo(a);
     std::string actorFilter = gtk_entry_get_text(GTK_ENTRY(a->filterActorEntry));
-    if (trim(yearFilter).empty() && genreSlug.empty() && trim(actorFilter).empty()) {
+    std::string subgenreFilter = gtk_entry_get_text(GTK_ENTRY(a->filterSubgenreEntry));
+    std::string directorFilter = gtk_entry_get_text(GTK_ENTRY(a->filterDirectorEntry));
+    if (trim(yearFilter).empty() && genreSlug.empty() && trim(actorFilter).empty() &&
+        trim(subgenreFilter).empty() && trim(directorFilter).empty()) {
         setLabelText(a->statusLabel, "Nenhum filtro preenchido. Use Limpar filtros para recarregar.");
         return;
     }
@@ -2934,12 +3094,13 @@ void onFilterApplyClicked(App* a) {
     int tabKind = a->modeSearch ? 0 : a->tab;
     std::string query = a->modeSearch ? a->lastQuery : "";
     startTask(a, TaskKind::List, "", [baseItems, tabKind, query, yearFilter, genreSlug,
-                                      actorFilter](Task& task) {
+                                      actorFilter, subgenreFilter, directorFilter](Task& task) {
         {
             std::lock_guard<std::mutex> lock(task.m);
             task.status = "Aplicando filtros...";
         }
-        ListResult r = applyFilters(task, baseItems, tabKind, query, yearFilter, genreSlug, actorFilter);
+        ListResult r = applyFilters(task, baseItems, tabKind, query, yearFilter, genreSlug,
+                                    actorFilter, subgenreFilter, directorFilter);
         std::lock_guard<std::mutex> lock(task.m);
         task.ok = r.ok;
         task.message = r.message;
@@ -2951,6 +3112,8 @@ void onFilterClearClicked(App* a) {
     if (a->busy) return;
     gtk_entry_set_text(GTK_ENTRY(a->filterYearEntry), "");
     gtk_entry_set_text(GTK_ENTRY(a->filterActorEntry), "");
+    gtk_entry_set_text(GTK_ENTRY(a->filterSubgenreEntry), "");
+    gtk_entry_set_text(GTK_ENTRY(a->filterDirectorEntry), "");
     gtk_combo_box_set_active(GTK_COMBO_BOX(a->filterGenreCombo), 0);
     if (a->filterPopover) gtk_popover_popdown(GTK_POPOVER(a->filterPopover));
     setLabelText(a->statusLabel, "Filtros limpos.");
@@ -3129,12 +3292,48 @@ gboolean onTimer(gpointer data) {
     return G_SOURCE_CONTINUE;
 }
 
+bool parseHexColor(const std::string& hex, int& red, int& green, int& blue) {
+    if (hex.size() != 7 || hex[0] != '#') return false;
+    unsigned int value = 0;
+    for (size_t i = 1; i < hex.size(); ++i) {
+        char c = hex[i];
+        value <<= 4;
+        if (c >= '0' && c <= '9') value += static_cast<unsigned int>(c - '0');
+        else if (c >= 'a' && c <= 'f') value += static_cast<unsigned int>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') value += static_cast<unsigned int>(c - 'A' + 10);
+        else return false;
+    }
+    red = static_cast<int>((value >> 16) & 0xFF);
+    green = static_cast<int>((value >> 8) & 0xFF);
+    blue = static_cast<int>(value & 0xFF);
+    return true;
+}
+
+std::string formatHexColor(int red, int green, int blue) {
+    char buffer[8];
+    std::snprintf(buffer, sizeof(buffer), "#%02X%02X%02X", red, green, blue);
+    return buffer;
+}
+
+std::string lightenHexColor(const std::string& hex) {
+    int red = 0, green = 0, blue = 0;
+    if (!parseHexColor(hex, red, green, blue)) return "#F6121D";
+    auto lighten = [](int channel) { return channel + (255 - channel) * 12 / 100; };
+    return formatHexColor(lighten(red), lighten(green), lighten(blue));
+}
+
+void replaceAllText(std::string& text, const std::string& from, const std::string& to) {
+    size_t pos = 0;
+    while ((pos = text.find(from, pos)) != std::string::npos) {
+        text.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+
 const char* kAppCss = R"CSS(
 window { background-color: #0B0B0B; color: #FFFFFF; font-family: "Segoe UI", "DejaVu Sans", "Liberation Sans", sans-serif; }
 .sidebar { background-color: #141414; border-right: 1px solid #262626; }
-.logo-box { padding: 18px 14px 10px 14px; }
-.logo-letter { color: #E50914; font-size: 36px; font-weight: bold; }
-.logo-text { color: #FFFFFF; font-size: 13px; font-weight: bold; }
+.app-title { color: #FFFFFF; font-size: 17px; font-weight: bold; text-shadow: none; }
 .sidebar-item {
   background: transparent; border: none; box-shadow: none;
   border-radius: 0 8px 8px 0; padding: 9px 6px; color: #CCCCCC;
@@ -3143,7 +3342,7 @@ window { background-color: #0B0B0B; color: #FFFFFF; font-family: "Segoe UI", "De
 .sidebar-item button, .sidebar-item label { color: #CCCCCC; }
 .sidebar-item:hover { background-color: #1A1A1A; }
 .sidebar-active { background-color: #262626; border-left: 3px solid #E50914; }
-.sidebar-active label { color: #E50914; font-weight: bold; }
+.sidebar-active label { color: #FFFFFF; font-weight: bold; text-shadow: none; }
 .header-bar { background-color: #141414; border-bottom: 1px solid #262626; padding: 10px 16px; }
 .search-entry {
   background-color: #1A1A1A; border: 1px solid #262626; border-radius: 8px;
@@ -3157,7 +3356,7 @@ entry:focus { border-color: #E50914; }
   border-radius: 8px; color: #FFFFFF; padding: 7px 14px; font-weight: bold;
   box-shadow: none;
 }
-.btn-primary label { color: #FFFFFF; font-weight: bold; }
+.btn-primary label { color: #FFFFFF; font-weight: bold; text-shadow: none; }
 .btn-primary:hover { background-color: #F6121D; }
 .btn-primary:disabled { background-color: #3A3A3A; border-color: #3A3A3A; }
 .btn-dark {
@@ -3200,7 +3399,7 @@ progressbar trough { background-color: #262626; border: none; border-radius: 4px
 progressbar progress { background-color: #E50914; border: none; border-radius: 4px; }
 .status-bar { background-color: #141414; border-top: 1px solid #262626; padding: 8px 14px; }
 .status-ok { color: #1DB954; font-weight: bold; }
-.status-error { color: #E50914; font-weight: bold; }
+.status-error { color: #D13438; font-weight: bold; }
 .status-text { color: #CCCCCC; font-size: 13px; }
 .speed-text { color: #999999; font-size: 12px; }
 .info-text { color: #999999; font-size: 12px; }
@@ -3228,6 +3427,38 @@ scrollbar { background-color: #141414; }
 scrollbar slider { background-color: #333333; border-radius: 6px; }
 )CSS";
 
+std::string buildAppCss(const std::string& accentColor) {
+    std::string css = kAppCss;
+    replaceAllText(css, "#F6121D", lightenHexColor(accentColor));
+    replaceAllText(css, "#E50914", accentColor);
+    return css;
+}
+
+void applyAppCss(App* a) {
+    if (!a->cssProvider) {
+        a->cssProvider = gtk_css_provider_new();
+        gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
+                                                  GTK_STYLE_PROVIDER(a->cssProvider),
+                                                  GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    GError* cssError = nullptr;
+    std::string css = buildAppCss(a->settings.accentColor);
+    gtk_css_provider_load_from_data(a->cssProvider, css.c_str(), -1, &cssError);
+    if (cssError) g_error_free(cssError);
+}
+
+void onSettingsAccentColorSet(GtkColorButton* button, App* a) {
+    GdkRGBA color;
+    gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(button), &color);
+    int red = static_cast<int>(color.red * 255.0 + 0.5);
+    int green = static_cast<int>(color.green * 255.0 + 0.5);
+    int blue = static_cast<int>(color.blue * 255.0 + 0.5);
+    a->settings.accentColor = formatHexColor(red, green, blue);
+    saveSettings(a->settings);
+    applyAppCss(a);
+    setLabelText(a->settingsStatusLabel, "Cor de destaque atualizada.");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3238,13 +3469,7 @@ int main(int argc, char** argv) {
     app.settings = loadSettings();
     makeDirs(app.settings.downloadFolder);
 
-    GtkCssProvider* provider = gtk_css_provider_new();
-    GError* cssError = nullptr;
-    gtk_css_provider_load_from_data(provider, kAppCss, -1, &cssError);
-    if (cssError) g_error_free(cssError);
-    gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), GTK_STYLE_PROVIDER(provider),
-                                              GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    g_object_unref(provider);
+    applyAppCss(&app);
 
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(app.window), "Saimo TV Downloader");
@@ -3254,9 +3479,11 @@ int main(int argc, char** argv) {
     GtkWidget* rootBox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(app.window), rootBox);
 
-    // Header: busca à direita (título fica na sidebar, sem duplicar).
+    // Header: nome do app à esquerda, busca à direita.
     GtkWidget* header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     addClass(header, "header-bar");
+    GtkWidget* appTitle = makeLabel("Saimo TV Downloader", "app-title");
+    gtk_box_pack_start(GTK_BOX(header), appTitle, FALSE, FALSE, 0);
     GtkWidget* headerSpacer = gtk_label_new("");
     gtk_widget_set_hexpand(headerSpacer, TRUE);
     gtk_box_pack_start(GTK_BOX(header), headerSpacer, TRUE, TRUE, 0);
@@ -3283,17 +3510,7 @@ int main(int argc, char** argv) {
     GtkWidget* sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     addClass(sidebar, "sidebar");
     gtk_widget_set_size_request(sidebar, 212, -1);
-    GtkWidget* logoBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    addClass(logoBox, "logo-box");
-    GtkWidget* logoLetter = gtk_label_new("N");
-    addClass(logoLetter, "logo-letter");
-    gtk_box_pack_start(GTK_BOX(logoBox), logoLetter, FALSE, FALSE, 0);
-    GtkWidget* logoText = gtk_label_new("Saimo TV Downloader");
-    addClass(logoText, "logo-text");
-    gtk_label_set_line_wrap(GTK_LABEL(logoText), FALSE);
-    gtk_label_set_xalign(GTK_LABEL(logoText), 0.0f);
-    gtk_box_pack_start(GTK_BOX(logoBox), logoText, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(sidebar), logoBox, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(sidebar, 14);
 
     app.navHomeBtn = makeNavButton(&app, "user-home", "Home");
     g_signal_connect_swapped(app.navHomeBtn, "clicked", G_CALLBACK(onHomeNavClicked), &app);
@@ -3543,6 +3760,29 @@ int main(int argc, char** argv) {
                                  app.settings.createSubfolders ? TRUE : FALSE);
     g_signal_connect_swapped(app.settingsSubfoldersCheck, "toggled", G_CALLBACK(onSettingsSubfoldersToggled), &app);
     gtk_box_pack_start(GTK_BOX(settingsPage), app.settingsSubfoldersCheck, FALSE, FALSE, 0);
+    GtkWidget* accentLabel = makeLabel("Cor de destaque (botões, selos e progresso)", "card-title");
+    gtk_box_pack_start(GTK_BOX(settingsPage), accentLabel, FALSE, FALSE, 0);
+    GtkWidget* accentRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    app.settingsAccentButton = gtk_color_button_new();
+    {
+        int red = 229, green = 9, blue = 20;
+        parseHexColor(app.settings.accentColor, red, green, blue);
+        GdkRGBA rgba;
+        rgba.red = red / 255.0;
+        rgba.green = green / 255.0;
+        rgba.blue = blue / 255.0;
+        rgba.alpha = 1.0;
+        gtk_color_chooser_set_rgba(GTK_COLOR_CHOOSER(app.settingsAccentButton), &rgba);
+    }
+    gtk_color_button_set_title(GTK_COLOR_BUTTON(app.settingsAccentButton),
+                               "Escolher cor de destaque");
+    g_signal_connect(app.settingsAccentButton, "color-set",
+                     G_CALLBACK(onSettingsAccentColorSet), &app);
+    gtk_box_pack_start(GTK_BOX(accentRow), app.settingsAccentButton, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(settingsPage), accentRow, FALSE, FALSE, 0);
+    GtkWidget* accentHint = makeLabel("A cor é aplicada na hora e salva no config.txt. O item ativo da sidebar usa texto branco, sem vermelho e sem sombra.", "dim-label");
+    gtk_label_set_line_wrap(GTK_LABEL(accentHint), TRUE);
+    gtk_box_pack_start(GTK_BOX(settingsPage), accentHint, FALSE, FALSE, 0);
     GtkWidget* settingsHint = makeLabel("Filme: <pasta>/<Título do filme>/<arquivo>.mp4 · Série: <pasta>/<Série>/Temporada N/<arquivo>.mp4. As configurações são salvas em ~/.config/saimotv-downloader/config.txt.", "dim-label");
     gtk_label_set_line_wrap(GTK_LABEL(settingsHint), TRUE);
     gtk_box_pack_start(GTK_BOX(settingsPage), settingsHint, FALSE, FALSE, 0);
@@ -3648,7 +3888,7 @@ int main(int argc, char** argv) {
     app.filterYearEntry = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(app.filterYearEntry), "Ano ou faixa de anos");
     gtk_box_pack_start(GTK_BOX(filterBox), app.filterYearEntry, FALSE, FALSE, 0);
-    GtkWidget* genreLabel = makeLabel("Gênero / Subgênero", "dim-label");
+    GtkWidget* genreLabel = makeLabel("Gênero", "dim-label");
     gtk_box_pack_start(GTK_BOX(filterBox), genreLabel, FALSE, FALSE, 0);
     app.filterGenreCombo = gtk_combo_box_text_new();
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(app.filterGenreCombo), "", "Todos os gêneros");
@@ -3659,9 +3899,19 @@ int main(int argc, char** argv) {
     app.filterActorEntry = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(app.filterActorEntry), "Nome do ator ou atriz");
     gtk_box_pack_start(GTK_BOX(filterBox), app.filterActorEntry, FALSE, FALSE, 0);
-    GtkWidget* actorHint = makeLabel("A busca por atores verifica o elenco das páginas dos primeiros 30 itens do conjunto atual.", "dim-label");
+    GtkWidget* actorHint = makeLabel("Séries por ator: elenco via TVmaze (api.tvmaze.com, gratuita e sem cadastro). Filmes e demais filtros usam as páginas do site (primeiros 30 itens do conjunto atual).", "dim-label");
     gtk_label_set_line_wrap(GTK_LABEL(actorHint), TRUE);
     gtk_box_pack_start(GTK_BOX(filterBox), actorHint, FALSE, FALSE, 0);
+    GtkWidget* subgenreLabel = makeLabel("Subgênero (palavra de um gênero da página do título)", "dim-label");
+    gtk_box_pack_start(GTK_BOX(filterBox), subgenreLabel, FALSE, FALSE, 0);
+    app.filterSubgenreEntry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app.filterSubgenreEntry), "Ex.: suspense, romance, crime");
+    gtk_box_pack_start(GTK_BOX(filterBox), app.filterSubgenreEntry, FALSE, FALSE, 0);
+    GtkWidget* directorLabel = makeLabel("Diretor", "dim-label");
+    gtk_box_pack_start(GTK_BOX(filterBox), directorLabel, FALSE, FALSE, 0);
+    app.filterDirectorEntry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app.filterDirectorEntry), "Nome do diretor");
+    gtk_box_pack_start(GTK_BOX(filterBox), app.filterDirectorEntry, FALSE, FALSE, 0);
     GtkWidget* filterApplyBtn = gtk_button_new_with_label("Aplicar filtros");
     addClass(filterApplyBtn, "btn-primary");
     g_signal_connect_swapped(filterApplyBtn, "clicked", G_CALLBACK(onFilterApplyClicked), &app);
