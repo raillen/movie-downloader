@@ -3128,7 +3128,7 @@ gboolean onTimer(gpointer data) {
 }
 
 const char* kAppCss = R"CSS(
-window { background-color: #0B0B0B; color: #FFFFFF; }
+window { background-color: #0B0B0B; color: #FFFFFF; font-family: "Segoe UI", "DejaVu Sans", "Liberation Sans", sans-serif; }
 .sidebar { background-color: #141414; border-right: 1px solid #262626; }
 .logo-box { padding: 18px 14px 10px 14px; }
 .logo-letter { color: #E50914; font-size: 36px; font-weight: bold; }
