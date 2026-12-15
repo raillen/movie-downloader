@@ -4,7 +4,7 @@ Programa em C++ com interface GTK3 escura (estilo Netflix: sidebar, hero, abas e
 
 ## Recursos
 
-- **Home**: hero com o item selecionado (backdrop recortado do pôster), abas **Todos / Filmes / Séries / Baixados**, seção **Meus Downloads** (arquivos locais) e grade de cards em pôster vertical (200×300) com selo de tipo (Filme/Série), estado e barra de progresso durante o download. Paginação Anterior/Próxima e alternância grade/lista. O nome do app fica no header, ao lado da busca, e o item ativo da sidebar usa apenas a barra lateral na cor de destaque (texto branco, sem sombra).
+- **Home**: hero com o item selecionado (backdrop recortado do pôster), abas **Todos / Filmes / Séries / Baixados**, seções **Continuar assistindo**, **Favoritos** e **Assistir mais tarde** (do cache local de progresso/listas, ver abaixo) e grade de cards em pôster vertical (200×300) com selo de tipo (Filme/Série), estado e barra de progresso durante o download. Paginação Anterior/Próxima e alternância grade/lista. O nome do app fica no header (compacto), ao lado da busca, e o item ativo da sidebar usa apenas a barra lateral na cor de destaque (texto branco, sem sombra).
 - **Pesquisar**: busca por título em filmes e séries (catálogo via sitemaps do site), ordenada por relevância.
 - **Filtros** (botão **Filtros** no topo): combináveis com a busca textual.
   - **Ano**: ano exato (`2024`) ou faixa (`2020-2024`), filtrando pela meta dos itens já carregados.
@@ -19,6 +19,7 @@ Programa em C++ com interface GTK3 escura (estilo Netflix: sidebar, hero, abas e
 - **Assistir (streaming)**: resolve as fontes MP4 da página (mesma extração/fallback do download) e abre o player externo encontrado no `PATH`, nesta ordem: `mpv`, `vlc`, `totem`, `gst-play-1.0` — sem baixar o arquivo para disco e sem bloquear a interface. No Windows, usa a abertura padrão do sistema. Se nenhum player estiver disponível, a barra de status avisa.
 - **Downloads** (sidebar): download ativo com progresso/informações e histórico recente do que terminou.
 - **Library** (sidebar): escaneia a pasta configurada por `.mp4`/`.part` (recursivo); usa o título do `info.json` quando existe e permite **Assistir** o arquivo local no player externo.
+- **Continuar assistindo / Favoritos / Assistir mais tarde**: ao assistir (streaming ou arquivo local), o programa grava no cache local (`watch-history.txt` na pasta de configuração) a minutagem em que parou (capturada via IPC do **mpv**; com outros players vale a última posição conhecida) e você volta de onde parou pelo botão **Continuar** — o mpv recebe `--start=`, o VLC `--start-time=`. Na tela de detalhes dá para **Favoritar** e marcar **Assistir mais tarde**; cada card das seções tem botão **✕** para remover o item daquela lista (em "Continuar assistindo", remove o progresso mantendo favorito/lista, se houver).
 - **Settings** (sidebar):
   - **Pasta de download** configurável (campo + botão Selecionar...), persistida em `~/.config/saimotv-downloader/config.txt` (`download_folder=...`, `create_subfolders=0/1`, `accent_color=#RRGGBB`; no Windows em `%APPDATA%\saimotv-downloader\config.txt`). Sem configuração, o padrão é `~/Downloads`.
   - **Criar subpastas automaticamente**: Filme → `<pasta>/<Título do filme>/<arquivo>.mp4`; Série → `<pasta>/<Série>/Temporada N/<arquivo>.mp4`.
@@ -65,7 +66,7 @@ cmake --build build -j
 ## Uso
 
 1. Use as abas **Todos/Filmes/Séries** ou digite um título e pressione **Pesquisar** (Enter). Ajuste ano/gênero/atores/subgênero/diretor em **Filtros** se quiser.
-2. Clique em um card para ver o item em destaque no hero. **Baixar** baixa filme (ou abre a série); **Assistir** abre o streaming no player externo; **Ver Pôster** mostra o pôster maior.
+2. Clique em um card para ver o item em destaque no hero. **Baixar** baixa filme (ou abre a série); **Assistir** abre o streaming no player externo; **Ver Pôster** mostra o pôster maior. Clicar duas vezes (ou **Detalhes** nas seções pessoais) abre a tela de detalhes: sinopse, ficha técnica, elenco, **Favoritar**/**Assistir mais tarde** e, para séries, episódios com miniatura e **Baixar**/**Assistir**.
 3. Numa série, escolha a temporada no combo: **Baixar**/**Assistir** por episódio ou **Baixar temporada** para a temporada inteira.
 4. Em **Settings**, defina a pasta padrão, as subpastas automáticas e a cor de destaque. Acompanhe em **Downloads** e reaproveite o conteúdo em **Library**.
 
@@ -77,3 +78,5 @@ cmake --build build -j
 - Filtros por atores de **filmes**, subgênero e diretor verificam no máximo os **primeiros 30** itens do conjunto atual (páginas de detalhe uma a uma); itens além disso não são verificados. O filtro de atores de **séries** usa o TVmaze e não tem esse limite, mas depende de o título da série no TVmaze coincidir com o título do catálogo do site.
 - O download baixa a primeira fonte MP4 que responder; alguns títulos antigos podem ter todas as fontes expiradas no site.
 - **Assistir** depende de um player externo instalado e de o site/CDN permitir o acesso direto à fonte MP4; sem player, nada é baixado para disco.
+- O site não fornece trailer oficial nos detalhes: a caixa "Trailer Oficial" da tela de detalhes usa o backdrop do pôster e o botão de play assiste ao conteúdo (filme ou primeiro episódio da temporada).
+- A posição de onde parou é capturada em tempo real apenas com o **mpv** (via socket IPC); com VLC/outros players a retomada usa a última posição registrada (o VLC recebe `--start-time=`).
